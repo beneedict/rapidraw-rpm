@@ -11,6 +11,7 @@ https://copr.fedorainfracloud.org/coprs/beneedict/rapidraw/
 |---|---|---|
 | `0001-Use-the-lens-correction-data-embedded-in-RAW-files.patch` | Liest die Korrekturdaten aus der RAW-Datei: DNG-Opcodes (`WarpRectilinear`, `FixVignetteRadial`) und Panasonic-Tag `0x0119`. Neuer Modus „embedded“ im Linsen-Panel. | [PR #1687](https://github.com/CyberTimon/RapidRAW/pull/1687), Issue [#1289](https://github.com/CyberTimon/RapidRAW/issues/1289) |
 | `0002-Evaluate-the-Lensfun-profiles-the-way-Lensfun-does.patch` | Wertet Lensfun-Profile wie Lensfun aus: Radius-Maßstab, Umrechnung der `ptlens`-Terme, kein Faktor 2,5. Wählt je Korrekturtyp den Eintrag mit passendem Crop-Faktor. | [PR #1705](https://github.com/CyberTimon/RapidRAW/pull/1705), Issues [#1688](https://github.com/CyberTimon/RapidRAW/issues/1688), [#1689](https://github.com/CyberTimon/RapidRAW/issues/1689) |
+| `0003-Prefer-embedded-lens-data-in-the-batch-auto-lens-cor.patch` | Die Stapel-Aktion „Autom. Objektivkorrektur“ im Kontextmenü nutzt die eingebetteten Daten wie das Linsen-Panel. Vorher nahm sie nur Lensfun. | – |
 
 Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://github.com/CyberTimon/RapidRAW/pull/1686)) ist seit v1.6.4 upstream enthalten.
 
@@ -19,7 +20,7 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 | Datei | Zweck |
 |---|---|
 | `rapidraw.spec` | RPM-Spec. Der Bau lädt Crates, npm-Pakete und ONNX Runtime aus dem Internet. |
-| `0001-*.patch`, `0002-*.patch` | Die Änderungen, erzeugt mit `git format-patch v<Version>..copr-<Version>`. |
+| `0001-*.patch` bis `0003-*.patch` | Die Änderungen, erzeugt mit `git format-patch v<Version>..copr-<Version>`. |
 | `make-srpm.sh` | Lädt das Quellarchiv des Tags und erzeugt das SRPM in `out/`. |
 | `copr-custom.sh` | Skript für die COPR-Quellmethode „Custom“. Erzeugt Spec und Quellen in COPR. |
 | `scripts/rebase-patches.sh` | Wendet die Patches auf ein neues Tag an. |
@@ -37,9 +38,9 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 
 1. Erzeuge das SRPM: `./make-srpm.sh`
 2. Baue das RPM mit Netzwerk:
-   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.6.7-1.fc44.src.rpm`
+   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.6.7-2.fc44.src.rpm`
 3. Das RPM liegt danach in `/var/lib/mock/fedora-44-x86_64/result/`.
-4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.6.7-1.fc44.x86_64.rpm`
+4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.6.7-2.fc44.x86_64.rpm`
 
 ## COPR einrichten (einmalig)
 

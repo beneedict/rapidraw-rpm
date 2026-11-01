@@ -13,7 +13,7 @@
 
 Name:           rapidraw
 Version:        1.6.7
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        GPU-accelerated RAW image editor with embedded lens correction
 License:        AGPL-3.0-only
 URL:            https://github.com/CyberTimon/RapidRAW
@@ -22,6 +22,8 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/RapidRAW-%{version}
 Patch0:         0001-Use-the-lens-correction-data-embedded-in-RAW-files.patch
 # Teil C (PR #1705, Issues #1688 und #1689): Lensfun-Rechenkette und Profilauswahl.
 Patch1:         0002-Evaluate-the-Lensfun-profiles-the-way-Lensfun-does.patch
+# Die Stapel-Aktion "Autom. Objektivkorrektur" nutzt die eingebetteten Daten wie das Linsen-Panel.
+Patch2:         0003-Prefer-embedded-lens-data-in-the-batch-auto-lens-cor.patch
 
 ExclusiveArch:  x86_64 aarch64
 
@@ -104,6 +106,10 @@ test -f %{buildroot}%{_prefix}/lib/RapidRAW/resources/libonnxruntime.so
 %{_metainfodir}/io.github.CyberTimon.RapidRAW.metainfo.xml
 
 %changelog
+* Sun Nov 01 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.6.7-2
+- Stapel-Aktion "Autom. Objektivkorrektur" bevorzugt die eingebetteten Daten
+- Ohne GCC-LTO bauen (Link-Fehler in libwebp-sys)
+
 * Sat Oct 31 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.6.7-1
 - Erstes Paket: RapidRAW 1.6.7 mit eingebetteter Linsenkorrektur (PR #1687)
   und korrigierter Lensfun-Auswertung (PR #1705)
