@@ -1,0 +1,143 @@
+# Prueft taeglich auf ein neues RapidRAW-Release. Passen die Patches und sind
+# die Pruefungen gruen, oeffnet der Workflow einen Pull Request. Sonst ein Issue.
+name: Neue RapidRAW-Version
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version ohne v, leer = neuestes Release'
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version ermitteln
+        id: version
+        run: |
+          set -euo pipefail
+          latest="${{ inputs.version }}"
+          if [[ -z "$latest" ]]; then
+            latest="$(gh api repos/CyberTimon/RapidRAW/releases/latest --jq .tag_name)"
+          fi
+          latest="${latest#v}"
+          current="$(sed -n 's/^Version:[[:space:]]*//p' rapidraw.spec)"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Spec: $current, Upstream: $latest"
+          skip=false
+          if [[ "$latest" == "$current" ]]; then
+            skip=true
+          elif [[ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)" != "$latest" ]]; then
+            skip=true
+          elif gh pr list --head "update-$latest" --state all --json number --jq length | grep -qv '^0$'; then
+            echo "Es gibt schon einen Pull Request fuer $latest."
+            skip=true
+          elif gh issue list --search "in:title \"RapidRAW $latest\"" --state open --json number --jq length | grep -qv '^0$'; then
+            echo "Es gibt schon ein offenes Issue fuer $latest."
+            skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
+      - name: Upstream klonen und Patches anwenden
+        if: steps.version.outputs.skip == 'false'
+        id: apply
+        run: |
+          git clone --quiet https://github.com/CyberTimon/RapidRAW.git "$RUNNER_TEMP/upstream"
+          scripts/rebase-patches.sh "${{ steps.version.outputs.latest }}" "$RUNNER_TEMP/upstream"
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        if: steps.version.outputs.skip == 'false'
+        with:
+          rustflags: ''
+          cache-workspaces: ${{ runner.temp }}/upstream/src-tauri
+
+      - uses: actions/setup-node@v4
+        if: steps.version.outputs.skip == 'false'
+        with:
+          node-version: '22'
+
+      - name: Systempakete
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl file \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Frontend bauen
+        if: steps.version.outputs.skip == 'false'
+        id: frontend
+        working-directory: ${{ runner.temp }}/upstream
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Rust pruefen
+        if: steps.version.outputs.skip == 'false'
+        id: rust
+        working-directory: ${{ runner.temp }}/upstream/src-tauri
+        run: |
+          set -o pipefail
+          { cargo fmt --check && cargo clippy && cargo test --lib; } 2>&1 | tee "$GITHUB_WORKSPACE/check.log"
+
+      - name: Pull Request oeffnen
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.latest }}"
+          scripts/update-package.sh "$v" "$RUNNER_TEMP/upstream"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "update-$v"
+          git add rapidraw.spec 0*.patch
+          git commit -m "Update auf RapidRAW $v"
+          git push origin "update-$v"
+          {
+            echo "RapidRAW [v$v](https://github.com/CyberTimon/RapidRAW/releases/tag/v$v) ist erschienen."
+            echo
+            echo "- Die Patches passen mit \`git am -3\`."
+            echo "- \`cargo fmt --check\`, \`cargo clippy\` und \`cargo test --lib\` sind gruen."
+            echo
+            echo "Vor dem Merge pruefen: Hat Upstream neue Stellen gebaut, die Geometrie verzerren"
+            echo "(\`apply_geometry_warp\`, Effekt-Karten, Masken)? Dort muss \`source_path\` ankommen."
+            echo "Nach dem Merge baut COPR automatisch."
+          } > pr.md
+          gh pr create --title "Update auf RapidRAW $v" --body-file pr.md --head "update-$v"
+
+      - name: Issue bei Fehler
+        if: failure() && steps.version.outputs.skip == 'false'
+        run: |
+          v="${{ steps.version.outputs.latest }}"
+          {
+            echo "Das automatische Update auf RapidRAW v$v ist gescheitert."
+            echo "Lauf: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo
+            echo "Patches anwenden: ${{ steps.apply.outcome }}"
+            echo "Frontend: ${{ steps.frontend.outcome }}"
+            echo "Rust (fmt, clippy, test): ${{ steps.rust.outcome }}"
+            for f in am.log check.log; do
+              if [[ -s "$f" ]]; then
+                echo; echo "<details><summary>$f</summary>"; echo; echo '```'
+                tail -n 80 "$f"
+                echo '```'; echo "</details>"
+              fi
+            done
+            echo
+            echo "Von Hand: Branch copr-<alt> auf v$v rebasen, Konflikte loesen, dann README, Abschnitt \"Neue RapidRAW-Version\"."
+          } > issue.md
+          gh issue create --title "Update auf RapidRAW $v gescheitert" --body-file issue.md
