@@ -50,6 +50,7 @@ jobs:
             skip=true
           elif gh issue list --search "in:title \"RapidRAW $latest\"" --state open --json number --jq length | grep -qv '^0$'; then
             echo "Es gibt schon ein offenes Issue fuer $latest."
+            echo "::warning::Offenes Issue fuer RapidRAW $latest vorhanden, Update uebersprungen."
             skip=true
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"

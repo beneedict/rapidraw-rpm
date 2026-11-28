@@ -39,13 +39,17 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 1. Erzeuge das SRPM: `./make-srpm.sh`
 2. Baue das RPM mit Netzwerk:
    `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.6.7-2.fc44.src.rpm`
+   Statt `fedora-44-x86_64` geht auch `fedora-45-x86_64`; Pfade unten dann entsprechend.
 3. Das RPM liegt danach in `/var/lib/mock/fedora-44-x86_64/result/`.
 4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.6.7-2.fc44.x86_64.rpm`
 
 ## COPR einrichten (einmalig)
 
 1. Lege das Projekt mit Netzwerk beim Bau an:
-   `copr-cli create rapidraw --chroot fedora-44-x86_64 --enable-net on`
+   `copr-cli create rapidraw --chroot fedora-44-x86_64 --chroot fedora-45-x86_64 --enable-net on`
+   `--chroot` lässt sich wiederholen. Später ändern:
+   `copr-cli modify rapidraw --chroot fedora-44-x86_64 --chroot fedora-45-x86_64`
+   (die Liste wird ersetzt, nicht ergänzt; fehlende Chroots werden abgeschaltet).
 2. Trage das Paket ein:
 
 ```
@@ -79,6 +83,15 @@ Dort muss `source_path` ankommen.
 ### Einrichtung (einmalig)
 
 1. Kopiere in COPR unter „Settings“ → „Integrations“ die Adresse „Custom webhook“.
+   Sie hat die Form
+   `https://copr.fedorainfracloud.org/webhooks/custom/<Projekt-ID>/<UUID>/<Paketname>/`
+   und endet auf dem Paketnamen, hier also auf `/rapidraw/`. Die Projekt-ID liefert
+   `curl -s "https://copr.fedorainfracloud.org/api_3/project?ownername=beneedict&projectname=rapidraw"`.
+   Beleg: `custom_url` in
+   [coprs_general.py](https://github.com/fedora-copr/copr/blob/main/frontend/coprs_frontend/coprs/views/coprs_ns/coprs_general.py)
+   ist `".../webhooks/custom/{copr.id}/{webhook_secret}/" + "<PACKAGE_NAME>/"`, und
+   [webhooks_general.py](https://github.com/fedora-copr/copr/blob/main/frontend/coprs_frontend/coprs/views/webhooks_ns/webhooks_general.py)
+   antwortet ohne Paketnamen mit `PACKAGE_NAME_REQUIRED`.
 2. Lege sie im GitHub-Repo als Secret `COPR_WEBHOOK_URL` an: `gh secret set COPR_WEBHOOK_URL`
 3. Erlaube Actions das Anlegen von Pull Requests: „Settings“ → „Actions“ → „General“ →
    „Allow GitHub Actions to create and approve pull requests“.
