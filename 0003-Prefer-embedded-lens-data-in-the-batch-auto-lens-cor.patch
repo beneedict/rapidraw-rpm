@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com>
 Date: Sun, 1 Nov 2026 10:16:31 +0100
-Subject: [PATCH] Prefer embedded lens data in the batch auto lens correction
+Subject: [PATCH 3/3] Prefer embedded lens data in the batch auto lens
+ correction
 
 The auto detection in the lens panel uses the correction data that is
 embedded in the RAW file first and falls back to Lensfun. The batch
@@ -14,31 +15,29 @@ to "embedded" when the file has embedded data, otherwise to "auto".
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- src-tauri/src/file_management.rs | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
+ src-tauri/src/library/sidecars.rs | 9 +++++++++
+ 1 file changed, 9 insertions(+)
 
-diff --git a/src-tauri/src/file_management.rs b/src-tauri/src/file_management.rs
-index eae0a5e8..16462294 100644
---- a/src-tauri/src/file_management.rs
-+++ b/src-tauri/src/file_management.rs
-@@ -3059,8 +3059,16 @@ pub async fn apply_auto_lens_correction_to_paths(
-                 metadata.adjustments = default_adjustments();
-             }
- 
-+            // Same rule as the auto detection in the lens panel: the data
-+            // embedded in the RAW file has priority over Lensfun.
-+            let has_embedded = source_path
-+                .to_str()
-+                .and_then(crate::embedded_lens_correction::cached_profile)
-+                .is_some();
-+            let mode = if has_embedded { "embedded" } else { "auto" };
+diff --git a/src-tauri/src/library/sidecars.rs b/src-tauri/src/library/sidecars.rs
+index b7b0d991..d7738664 100644
+--- a/src-tauri/src/library/sidecars.rs
++++ b/src-tauri/src/library/sidecars.rs
+@@ -367,6 +367,15 @@ pub async fn apply_auto_lens_correction_to_paths(
+                 {
+                     obj.insert(key.to_string(), value);
+                 }
 +
-             if let Some(obj) = metadata.adjustments.as_object_mut() {
--                obj.insert("lensCorrectionMode".to_string(), serde_json::json!("auto"));
++                // Same rule as the auto detection in the lens panel: the data
++                // embedded in the RAW file has priority over Lensfun.
++                let has_embedded = source_path
++                    .to_str()
++                    .and_then(crate::adjustments::embedded_lens_correction::cached_profile)
++                    .is_some();
++                let mode = if has_embedded { "embedded" } else { "auto" };
 +                obj.insert("lensCorrectionMode".to_string(), serde_json::json!(mode));
-                 obj.insert("lensDistortionEnabled".to_string(), serde_json::json!(true));
-                 obj.insert("lensTcaEnabled".to_string(), serde_json::json!(true));
-                 obj.insert("lensVignetteEnabled".to_string(), serde_json::json!(true));
+             }
+         });
+     })
 -- 
-2.56.0
+2.56.1
 

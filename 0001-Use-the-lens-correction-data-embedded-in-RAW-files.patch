@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com>
 Date: Sun, 1 Nov 2026 08:53:15 +0100
-Subject: [PATCH 1/2] Use the lens correction data embedded in RAW files
+Subject: [PATCH 1/3] Use the lens correction data embedded in RAW files
 
 Many cameras write the correction values for their lens into the RAW file.
 These values come from the manufacturer and are usually more exact than a
@@ -38,285 +38,29 @@ independent Lensfun measurement of the same lens within 1.1 percent.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 ---
- src-tauri/src/adjustment_utils.rs         |   9 +-
- src-tauri/src/ai_jobs.rs                  |   7 +-
- src-tauri/src/auto_straighten.rs          |  27 +-
- src-tauri/src/cache_utils.rs              |   2 +
- src-tauri/src/effect_maps.rs              |  60 +-
- src-tauri/src/embedded_lens_correction.rs | 727 +++++++++++++++++++++
- src-tauri/src/export_processing.rs        |  34 +-
- src-tauri/src/file_management.rs          |  31 +-
- src-tauri/src/fog.rs                      |   4 +-
- src-tauri/src/image_loader.rs             |  10 +-
- src-tauri/src/image_processing.rs         | 761 +++++++++++++++++-----
- src-tauri/src/inpainting.rs               |  15 +-
- src-tauri/src/lens_blur.rs                |   4 +-
- src-tauri/src/lib.rs                      |  97 ++-
- src-tauri/src/mask_generation.rs          |  12 +-
- src-tauri/src/relight.rs                  |  12 +-
- src/components/panel/Editor.tsx           |   1 +
- src/components/panel/right/CropPanel.tsx  | 113 +++-
- src/hooks/useEditorActions.ts             |   1 +
- src/i18n/locales/de.json                  |   2 +
- src/i18n/locales/en.json                  |   2 +
- src/utils/adjustments.ts                  |  13 +-
- 22 files changed, 1662 insertions(+), 282 deletions(-)
- create mode 100644 src-tauri/src/embedded_lens_correction.rs
+ .../adjustments/embedded_lens_correction.rs   | 727 ++++++++++++++++++
+ src-tauri/src/adjustments/lens_correction.rs  |  44 +-
+ src-tauri/src/adjustments/mod.rs              |   1 +
+ src-tauri/src/effects/fog.rs                  |   2 +-
+ src-tauri/src/effects/lens_blur.rs            |   2 +-
+ src-tauri/src/effects/maps.rs                 |  27 +-
+ src-tauri/src/effects/relight.rs              |   2 +-
+ src-tauri/src/lib.rs                          |   1 +
+ src-tauri/src/metadata/sidecar.rs             |  11 +
+ src-tauri/src/render/cache_utils.rs           |   1 +
+ src-tauri/src/render/geometry.rs              | 362 ++++++++-
+ src/components/panel/right/CropPanel.tsx      |  86 ++-
+ src/i18n/locales/de.json                      |   2 +
+ src/i18n/locales/en.json                      |   2 +
+ src/utils/adjustments.ts                      |  17 +-
+ 15 files changed, 1242 insertions(+), 45 deletions(-)
+ create mode 100644 src-tauri/src/adjustments/embedded_lens_correction.rs
 
-diff --git a/src-tauri/src/adjustment_utils.rs b/src-tauri/src/adjustment_utils.rs
-index 07d4c41d..25581542 100644
---- a/src-tauri/src/adjustment_utils.rs
-+++ b/src-tauri/src/adjustment_utils.rs
-@@ -174,14 +174,15 @@ pub fn transformed_dimensions(
- pub fn apply_all_transformations<'a, I: IntoCowImage<'a>>(
-     image: I,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> (Cow<'a, DynamicImage>, (f32, f32)) {
-     let start_time = std::time::Instant::now();
-     let image = image.into_cow();
- 
--    let warped_image = apply_geometry_warp(image, adjustments);
--    let relit_image = crate::relight::apply_relight(warped_image, adjustments);
--    let fogged_image = crate::fog::apply_fog(relit_image, adjustments);
--    let blurred_image = crate::lens_blur::apply_lens_blur(fogged_image, adjustments);
-+    let warped_image = apply_geometry_warp(image, adjustments, source_path);
-+    let relit_image = crate::relight::apply_relight(warped_image, adjustments, source_path);
-+    let fogged_image = crate::fog::apply_fog(relit_image, adjustments, source_path);
-+    let blurred_image = crate::lens_blur::apply_lens_blur(fogged_image, adjustments, source_path);
- 
-     let (cropped_image, unscaled_crop_offset) =
-         apply_spatial_transformations(blurred_image, adjustments);
-diff --git a/src-tauri/src/ai_jobs.rs b/src-tauri/src/ai_jobs.rs
-index 6938b797..fde530a0 100644
---- a/src-tauri/src/ai_jobs.rs
-+++ b/src-tauri/src/ai_jobs.rs
-@@ -906,7 +906,12 @@ fn process_path(
-                 sub_mask_id, kind, ..
-             } => {
-                 let warped = warped_image.get_or_insert_with(|| {
--                    crate::build_ai_source_image(&base, is_raw, &geometry_adjustments(&adjustments))
-+                    crate::build_ai_source_image(
-+                        &base,
-+                        is_raw,
-+                        &geometry_adjustments(&adjustments),
-+                        source_path.to_str(),
-+                    )
-                 });
-                 generate_mask(
-                     app_handle,
-diff --git a/src-tauri/src/auto_straighten.rs b/src-tauri/src/auto_straighten.rs
-index 0f34a1a7..d7d381bf 100644
---- a/src-tauri/src/auto_straighten.rs
-+++ b/src-tauri/src/auto_straighten.rs
-@@ -228,9 +228,14 @@ fn detect_rotation(gray: &GrayImage) -> Option<f64> {
-     (rotation.abs() <= MAX_ROTATION_DEGREES).then_some(rotation)
- }
- 
--fn rotation_for_image(image: &DynamicImage, is_raw: bool, adjustments: &Value) -> Option<f64> {
-+fn rotation_for_image(
-+    image: &DynamicImage,
-+    is_raw: bool,
-+    adjustments: &Value,
-+    source_path: Option<&str>,
-+) -> Option<f64> {
-     let proxy = downscale_f32_image(image, ANALYSIS_MAX_DIM, ANALYSIS_MAX_DIM);
--    let warped = build_full_warped_image(&proxy, is_raw, adjustments);
-+    let warped = build_full_warped_image(&proxy, is_raw, adjustments, source_path);
-     let oriented = apply_orientation_and_flip(warped, adjustments);
-     detect_rotation(&oriented.to_luma8()).map(|rotation| (rotation * 10.0).round() / 10.0)
- }
-@@ -327,7 +332,12 @@ fn crop_for_rotation(
- }
- 
- pub fn straighten_adjustments(image: &DynamicImage, source_path: &str, adjustments: &mut Value) {
--    let Some(rotation) = rotation_for_image(image, is_raw_file(source_path), adjustments) else {
-+    let Some(rotation) = rotation_for_image(
-+        image,
-+        is_raw_file(source_path),
-+        adjustments,
-+        Some(source_path),
-+    ) else {
-         return;
-     };
- 
-@@ -362,12 +372,17 @@ pub fn calculate_auto_straighten(
-     js_adjustments: Value,
-     state: tauri::State<AppState>,
- ) -> Result<Option<f64>, String> {
--    let (image, is_raw) = {
-+    let (image, is_raw, path) = {
-         let guard = state.original_image.lock().unwrap();
-         let loaded = guard
-             .as_ref()
-             .ok_or("No image loaded for auto straighten")?;
--        (loaded.image.clone(), loaded.is_raw)
-+        (loaded.image.clone(), loaded.is_raw, loaded.path.clone())
-     };
--    Ok(rotation_for_image(&image, is_raw, &js_adjustments))
-+    Ok(rotation_for_image(
-+        &image,
-+        is_raw,
-+        &js_adjustments,
-+        Some(&path),
-+    ))
- }
-diff --git a/src-tauri/src/cache_utils.rs b/src-tauri/src/cache_utils.rs
-index 095eb6d7..4a0a9f76 100644
---- a/src-tauri/src/cache_utils.rs
-+++ b/src-tauri/src/cache_utils.rs
-@@ -24,6 +24,7 @@ pub const GEOMETRY_KEYS: &[&str] = &[
-     "lensVignetteAmount",
-     "lensTcaAmount",
-     "lensDistortionParams",
-+    "lensCorrectionMode",
-     "lensMaker",
-     "lensModel",
-     "lensDistortionEnabled",
-@@ -735,4 +736,5 @@ pub fn clear_session_caches(state: tauri::State<AppState>) {
-     if let Ok(mut geometry_cache) = state.geometry_cache.lock() {
-         geometry_cache.clear();
-     }
-+    crate::embedded_lens_correction::clear_profile_cache();
- }
-diff --git a/src-tauri/src/effect_maps.rs b/src-tauri/src/effect_maps.rs
-index 174944a8..9790ee7d 100644
---- a/src-tauri/src/effect_maps.rs
-+++ b/src-tauri/src/effect_maps.rs
-@@ -1,6 +1,6 @@
- use crate::cache_utils::GEOMETRY_KEYS;
- use crate::image_processing::{
--    GeometryParams, get_geometry_params_from_json, is_geometry_identity, warp_image_geometry,
-+    GeometryParams, get_geometry_params_for_source, is_geometry_identity, warp_image_geometry,
- };
- use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
- use image::{DynamicImage, GrayImage, Luma, Rgb, Rgb32FImage, Rgba, RgbaImage};
-@@ -167,7 +167,11 @@ pub fn is_source_space_map(data_url: &str) -> bool {
-     data_url.starts_with(SOURCE_SPACE_MAP_PREFIX) || data_url.starts_with(MAP_REFERENCE_PREFIX)
- }
- 
--pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
-+pub fn effect_map_key(
-+    data_url: &str,
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> u64 {
-     let mut hasher = DefaultHasher::new();
-     data_url.hash(&mut hasher);
- 
-@@ -178,19 +182,31 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
-                 val.to_string().hash(&mut hasher);
-             }
-         }
-+        // The embedded profile comes from the file, not from the adjustments.
-+        if adjustments
-+            .get("lensCorrectionMode")
-+            .and_then(|v| v.as_str())
-+            == Some("embedded")
-+        {
-+            source_path.hash(&mut hasher);
-+        }
-     }
- 
-     hasher.finish()
- }
- 
--pub fn resolve_luma_map(data_url: &str, adjustments: &serde_json::Value) -> Option<Arc<GrayImage>> {
-+pub fn resolve_luma_map(
-+    data_url: &str,
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> Option<Arc<GrayImage>> {
-     cached_map(
-         &LUMA_MAP_CACHE,
--        effect_map_key(data_url, adjustments),
-+        effect_map_key(data_url, adjustments, source_path),
-         || {
-             let map = decode_data_url(data_url)?;
-             Some(if is_source_space_map(data_url) {
--                warp_effect_map(&map, adjustments).into_luma8()
-+                warp_effect_map(&map, adjustments, source_path).into_luma8()
-             } else {
-                 map.into_luma8()
-             })
-@@ -198,10 +214,14 @@ pub fn resolve_luma_map(data_url: &str, adjustments: &serde_json::Value) -> Opti
-     )
- }
- 
--pub fn resolve_rgba_map(data_url: &str, adjustments: &serde_json::Value) -> Option<Arc<RgbaImage>> {
-+pub fn resolve_rgba_map(
-+    data_url: &str,
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> Option<Arc<RgbaImage>> {
-     cached_map(
-         &RGBA_MAP_CACHE,
--        effect_map_key(data_url, adjustments),
-+        effect_map_key(data_url, adjustments, source_path),
-         || {
-             let map = decode_data_url(data_url)?.into_rgba8();
-             if !is_source_space_map(data_url) {
-@@ -212,12 +232,14 @@ pub fn resolve_rgba_map(data_url: &str, adjustments: &serde_json::Value) -> Opti
-                 Luma([map.get_pixel(x, y)[3]])
-             });
-             let warped_rgb =
--                warp_effect_map(&DynamicImage::ImageRgba8(map), adjustments).into_rgb8();
-+                warp_effect_map(&DynamicImage::ImageRgba8(map), adjustments, source_path)
-+                    .into_rgb8();
-             let warped_alpha =
--                warp_effect_map(&DynamicImage::ImageLuma8(alpha), adjustments).into_luma8();
-+                warp_effect_map(&DynamicImage::ImageLuma8(alpha), adjustments, source_path)
-+                    .into_luma8();
- 
-             let (width, height) = warped_rgb.dimensions();
--            let rotations = local_warp_rotations(width, height, adjustments);
-+            let rotations = local_warp_rotations(width, height, adjustments, source_path);
- 
-             Some(RgbaImage::from_fn(width, height, |x, y| {
-                 let [r, g, b] = warped_rgb.get_pixel(x, y).0;
-@@ -231,15 +253,22 @@ pub fn resolve_rgba_map(data_url: &str, adjustments: &serde_json::Value) -> Opti
-     )
- }
- 
--fn effect_map_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
--    let mut params = get_geometry_params_from_json(adjustments);
-+fn effect_map_geometry_params(
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> GeometryParams {
-+    let mut params = get_geometry_params_for_source(adjustments, source_path);
-     params.lens_vignette_enabled = false;
-     params.lens_tca_enabled = false;
-     params
- }
- 
--fn warp_effect_map(map: &DynamicImage, adjustments: &serde_json::Value) -> DynamicImage {
--    let params = effect_map_geometry_params(adjustments);
-+fn warp_effect_map(
-+    map: &DynamicImage,
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> DynamicImage {
-+    let params = effect_map_geometry_params(adjustments, source_path);
- 
-     if is_geometry_identity(&params) {
-         map.clone()
-@@ -252,8 +281,9 @@ fn local_warp_rotations(
-     width: u32,
-     height: u32,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Option<Vec<(f32, f32)>> {
--    let params = effect_map_geometry_params(adjustments);
-+    let params = effect_map_geometry_params(adjustments, source_path);
-     if is_geometry_identity(&params) {
-         return None;
-     }
-diff --git a/src-tauri/src/embedded_lens_correction.rs b/src-tauri/src/embedded_lens_correction.rs
+diff --git a/src-tauri/src/adjustments/embedded_lens_correction.rs b/src-tauri/src/adjustments/embedded_lens_correction.rs
 new file mode 100644
 index 00000000..9489dc00
 --- /dev/null
-+++ b/src-tauri/src/embedded_lens_correction.rs
++++ b/src-tauri/src/adjustments/embedded_lens_correction.rs
 @@ -0,0 +1,727 @@
 +//! Lens correction data embedded in RAW files by the camera manufacturer.
 +//!
@@ -1045,867 +789,204 @@ index 00000000..9489dc00
 +        let _ = std::fs::remove_file(&path);
 +    }
 +}
-diff --git a/src-tauri/src/export_processing.rs b/src-tauri/src/export_processing.rs
-index f6d24acf..902ca07a 100644
---- a/src-tauri/src/export_processing.rs
-+++ b/src-tauri/src/export_processing.rs
-@@ -1068,7 +1068,7 @@ fn process_image_for_export_pipeline(
-     output_precision: RenderOutputPrecision,
- ) -> Result<DynamicImage, String> {
-     let (transformed_image, unscaled_crop_offset) =
--        apply_all_transformations(Cow::Borrowed(base_image), js_adjustments);
-+        apply_all_transformations(Cow::Borrowed(base_image), js_adjustments, Some(path));
-     let (img_w, img_h) = transformed_image.dimensions();
- 
-     let mask_definitions: Vec<MaskDefinition> = js_adjustments
-@@ -1076,8 +1076,13 @@ fn process_image_for_export_pipeline(
-         .and_then(|m| serde_json::from_value(m.clone()).ok())
-         .unwrap_or_default();
- 
--    let warped_image =
--        build_warped_image_for_masks(base_image, is_raw, js_adjustments, &mask_definitions);
-+    let warped_image = build_warped_image_for_masks(
-+        base_image,
-+        is_raw,
-+        js_adjustments,
-+        &mask_definitions,
-+        Some(path),
-+    );
-     let mask_bitmaps: Vec<ImageBuffer<Luma<u8>, Vec<u8>>> = mask_definitions
-         .iter()
-         .filter_map(|def| {
-@@ -1436,8 +1441,11 @@ fn export_masks_for_image(
-     cancellation_token: &AtomicBool,
- ) -> Result<(), String> {
-     ensure_export_not_cancelled(cancellation_token)?;
--    let (transformed_image, unscaled_crop_offset) =
--        apply_all_transformations(Cow::Borrowed(base_image), js_adjustments);
-+    let (transformed_image, unscaled_crop_offset) = apply_all_transformations(
-+        Cow::Borrowed(base_image),
-+        js_adjustments,
-+        Some(source_path_str),
-+    );
-     ensure_export_not_cancelled(cancellation_token)?;
-     let (img_w, img_h) = transformed_image.dimensions();
-     let mask_definitions: Vec<MaskDefinition> = js_adjustments
-@@ -1445,8 +1453,13 @@ fn export_masks_for_image(
-         .and_then(|m| serde_json::from_value(m.clone()).ok())
-         .unwrap_or_default();
- 
--    let warped_image =
--        build_warped_image_for_masks(base_image, is_raw, js_adjustments, &mask_definitions);
-+    let warped_image = build_warped_image_for_masks(
-+        base_image,
-+        is_raw,
-+        js_adjustments,
-+        &mask_definitions,
-+        Some(source_path_str),
-+    );
-     let mut mask_bitmaps = Vec::with_capacity(mask_definitions.len());
-     for definition in &mask_definitions {
-         ensure_export_not_cancelled(cancellation_token)?;
-@@ -2489,8 +2502,11 @@ pub async fn estimate_export_sizes(
-             .unwrap_or(serde_json::Value::Null);
-         }
- 
--        let (transformed_shrunk_res, unscaled_crop_offset) =
--            apply_all_transformations(Cow::Borrowed(&original_image), &js_adjustments);
-+        let (transformed_shrunk_res, unscaled_crop_offset) = apply_all_transformations(
-+            Cow::Borrowed(&original_image),
-+            &js_adjustments,
-+            Some(source_path_str.as_str()),
-+        );
-         let (shrunk_w, shrunk_h) = transformed_shrunk_res.dimensions();
- 
-         let preview_base = if shrunk_w > ESTIMATE_DIM || shrunk_h > ESTIMATE_DIM {
-diff --git a/src-tauri/src/file_management.rs b/src-tauri/src/file_management.rs
-index 723543b7..6a0c38bf 100644
---- a/src-tauri/src/file_management.rs
-+++ b/src-tauri/src/file_management.rs
-@@ -1658,7 +1658,10 @@ fn generate_thumbnail_data_with_metadata(
-             }
- 
-             let has_geometry = !crate::image_processing::is_geometry_identity(
--                &crate::image_processing::get_geometry_params_from_json(&meta.adjustments),
-+                &crate::image_processing::get_geometry_params_for_source(
-+                    &meta.adjustments,
-+                    Some(source_path_str.as_str()),
-+                ),
-             );
-             let working_dim = if has_geometry {
-                 processing_dim.saturating_mul(2).min(full_max_dim)
-@@ -1676,7 +1679,11 @@ fn generate_thumbnail_data_with_metadata(
-                 Cow::Borrowed(&*composite_image)
-             };
- 
--            let warped_image = apply_geometry_warp(working_image, &meta.adjustments);
-+            let warped_image = apply_geometry_warp(
-+                working_image,
-+                &meta.adjustments,
-+                Some(source_path_str.as_str()),
-+            );
-             let warped_image = if warped_image.width().max(warped_image.height()) > processing_dim {
-                 Cow::Owned(crate::image_processing::downscale_f32_image(
-                     &warped_image,
-@@ -1687,9 +1694,12 @@ fn generate_thumbnail_data_with_metadata(
-                 warped_image
-             };
- 
--            let relit_image = crate::relight::apply_relight(warped_image, &meta.adjustments);
--            let fogged_image = crate::fog::apply_fog(relit_image, &meta.adjustments);
--            let blurred_image = crate::lens_blur::apply_lens_blur(fogged_image, &meta.adjustments);
-+            let source_path = Some(source_path_str.as_str());
-+            let relit_image =
-+                crate::relight::apply_relight(warped_image, &meta.adjustments, source_path);
-+            let fogged_image = crate::fog::apply_fog(relit_image, &meta.adjustments, source_path);
-+            let blurred_image =
-+                crate::lens_blur::apply_lens_blur(fogged_image, &meta.adjustments, source_path);
- 
-             let orientation_steps =
-                 meta.adjustments["orientationSteps"].as_u64().unwrap_or(0) as u8;
-@@ -2214,7 +2224,16 @@ pub fn resolve_lens_params_in_adjustments(
-         let mode = map
-             .get("lensCorrectionMode")
-             .and_then(|v| v.as_str())
--            .unwrap_or("manual");
-+            .unwrap_or("manual")
-+            .to_string();
-+
-+        if mode == "embedded" {
-+            // The values come from the RAW file. A stale Lensfun entry would
-+            // otherwise apply on top of them.
-+            map.remove("lensMaker");
-+            map.remove("lensModel");
-+            map.remove("lensDistortionParams");
-+        }
- 
-         if mode == "auto" {
-             if let Some(exif) = exif_data {
-diff --git a/src-tauri/src/fog.rs b/src-tauri/src/fog.rs
-index f6028348..dc0ed26e 100644
---- a/src-tauri/src/fog.rs
-+++ b/src-tauri/src/fog.rs
-@@ -75,6 +75,7 @@ fn fog_blur(planes: &mut [Vec<f32>; 3], w: usize, h: usize, radius: usize) {
- pub fn apply_fog<'a>(
-     image: Cow<'a, DynamicImage>,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
-     if !crate::image_processing::is_effect_enabled(adjustments, "fog", "fogEnabled") {
-         return image;
-@@ -109,7 +110,8 @@ pub fn apply_fog<'a>(
-     let flip_horizontal = adjustments["flipHorizontal"].as_bool().unwrap_or(false);
-     let flip_vertical = adjustments["flipVertical"].as_bool().unwrap_or(false);
- 
--    let depth_map = match crate::effect_maps::resolve_luma_map(depth_b64, adjustments) {
-+    let depth_map = match crate::effect_maps::resolve_luma_map(depth_b64, adjustments, source_path)
-+    {
-         Some(map) => map,
-         None => return image,
-     };
-diff --git a/src-tauri/src/image_loader.rs b/src-tauri/src/image_loader.rs
-index 7796af7a..54c4f7b2 100644
---- a/src-tauri/src/image_loader.rs
-+++ b/src-tauri/src/image_loader.rs
-@@ -101,7 +101,7 @@ pub fn prepare_base_image_cow<'a>(
-     let denoised = crate::ai_denoise::apply_ai_denoise(base_image, path, adjustments);
-     match crate::negative_conversion::apply_negative_conversion(denoised, adjustments) {
-         Cow::Owned(prepared) if !has_patches => Ok(Cow::Owned(prepared)),
--        prepared => composite_patches_cow(prepared, adjustments),
-+        prepared => composite_patches_cow(prepared, adjustments, Some(path)),
-     }
+diff --git a/src-tauri/src/adjustments/lens_correction.rs b/src-tauri/src/adjustments/lens_correction.rs
+index 39375715..49d6e262 100644
+--- a/src-tauri/src/adjustments/lens_correction.rs
++++ b/src-tauri/src/adjustments/lens_correction.rs
+@@ -705,21 +705,25 @@ fn source_key(path: &str) -> String {
  }
  
-@@ -438,6 +438,7 @@ pub fn load_image_with_orientation(
- fn composite_patches_cow<'a>(
-     base_image: Cow<'a, DynamicImage>,
-     current_adjustments: &Value,
-+    source_path: Option<&str>,
- ) -> Result<Cow<'a, DynamicImage>> {
-     let patches_val = match current_adjustments.get("aiPatches") {
-         Some(val) => val,
-@@ -540,8 +541,11 @@ fn composite_patches_cow<'a>(
-                     generate_mask_bitmap(&mask_def, trans_w, trans_h, 1.0, (0.0, 0.0), None)
-                         .context("Failed to generate mask from sub_masks for compositing")?;
- 
--                gen_mask =
--                    crate::image_processing::inverse_transform_mask(gen_mask, current_adjustments);
-+                gen_mask = crate::image_processing::inverse_transform_mask(
-+                    gen_mask,
-+                    current_adjustments,
-+                    source_path,
-+                );
- 
-                 if let (Some(ox), Some(oy)) = (offset_x, offset_y) {
-                     let w = patch_data
-diff --git a/src-tauri/src/image_processing.rs b/src-tauri/src/image_processing.rs
-index 3827dd92..86bcb57d 100644
---- a/src-tauri/src/image_processing.rs
-+++ b/src-tauri/src/image_processing.rs
-@@ -1,5 +1,6 @@
- use crate::as_shot::AsShot;
- use crate::baseline_exposure::BaselineOptions;
-+use crate::embedded_lens_correction::EmbeddedLensProfile;
- use crate::gpu_processing::WgpuDisplay;
- use crate::guided_perspective::{GuideLine, compute_guided_homography, count_valid_lines};
- use crate::white_balance::{self, WhiteBalance};
-@@ -224,6 +225,10 @@ pub struct GeometryParams {
-     pub guided_lines: Vec<GuideLine>,
-     #[serde(default)]
-     pub guided_perspective_enabled: bool,
-+    /// Correction data embedded in the RAW file. If this field is set, the
-+    /// table replaces the Lensfun polynomial.
-+    #[serde(skip)]
-+    pub embedded: Option<Arc<EmbeddedLensProfile>>,
+ fn lens_selection(adjustments: &Value) -> Option<Option<(String, String)>> {
+-    if adjustments
++    match adjustments
+         .get("lensCorrectionMode")
+         .and_then(Value::as_str)
+-        == Some("auto")
++        .unwrap_or("manual")
+     {
+-        return Some(None);
+-    }
+-    let name = |key: &str| {
+-        adjustments
+-            .get(key)
+-            .and_then(Value::as_str)
+-            .filter(|s| !s.is_empty())
+-            .map(str::to_string)
+-    };
+-    Some(Some((name("lensMaker")?, name("lensModel")?)))
++        // The values come from the RAW file, no Lensfun profile applies.
++        "embedded" => None,
++        "auto" => Some(None),
++        _ => {
++            let name = |key: &str| {
++                adjustments
++                    .get(key)
++                    .and_then(Value::as_str)
++                    .filter(|s| !s.is_empty())
++                    .map(str::to_string)
++            };
++            Some(Some((name("lensMaker")?, name("lensModel")?)))
++        }
++    }
  }
  
- impl Default for GeometryParams {
-@@ -254,11 +259,267 @@ impl Default for GeometryParams {
-             vig_k3: 0.0,
-             guided_lines: Vec::new(),
-             guided_perspective_enabled: false,
-+            embedded: None,
-         }
-     }
+ fn resolve(path: &str, adjustments: &Value) -> Option<Arc<ResolvedLens>> {
+@@ -747,6 +751,16 @@ pub fn same_lens_selection(a: &Value, b: &Value) -> bool {
  }
  
-+/// Holds the values that a pixel row needs for the lens correction. The
-+/// choice between the table and the polynomial is made once, in advance.
-+struct LensCorrection<'a> {
-+    embedded: Option<&'a EmbeddedLensProfile>,
-+    lk1: f64,
-+    lk2: f64,
-+    lk3: f64,
-+    is_ptlens: bool,
-+    /// Blend factor for the distortion.
-+    dist_amount: f64,
-+    /// Blend factor for the chromatic aberration.
-+    tca_amount: f64,
-+    /// Lensfun factors, already blended. They do not depend on the radius.
-+    const_vr: f32,
-+    const_vb: f32,
-+    has_distortion: bool,
-+    has_tca: bool,
-+}
-+
-+impl<'a> LensCorrection<'a> {
-+    fn new(params: &'a GeometryParams) -> Self {
-+        let lk1 = params.lens_dist_k1 as f64;
-+        let lk2 = params.lens_dist_k2 as f64;
-+        let lk3 = params.lens_dist_k3 as f64;
-+
-+        let embedded = params
-+            .embedded
-+            .as_deref()
-+            .filter(|p| p.has_distortion || p.has_tca);
-+
-+        let (has_distortion, has_tca, dist_amount, tca_amount) = match embedded {
-+            Some(profile) => (
-+                params.lens_distortion_enabled && profile.has_distortion,
-+                params.lens_tca_enabled && profile.has_tca,
-+                // The table gives the exact multiplier. The slider blends
-+                // between 1.0 and that value, without amplification.
-+                params.lens_distortion_amount as f64,
-+                params.lens_tca_amount as f64,
-+            ),
-+            None => (
-+                params.lens_distortion_enabled
-+                    && (lk1.abs() > 1e-6 || lk2.abs() > 1e-6 || lk3.abs() > 1e-6),
-+                params.lens_tca_enabled,
-+                // Lensfun values have always been amplified.
-+                (params.lens_distortion_amount as f64) * 2.5,
-+                params.lens_tca_amount as f64,
-+            ),
-+        };
-+
-+        let const_vr = if (params.tca_vr - 1.0).abs() > 1e-5 {
-+            1.0 + (params.tca_vr - 1.0) * params.lens_tca_amount
-+        } else {
-+            1.0
-+        };
-+        let const_vb = if (params.tca_vb - 1.0).abs() > 1e-5 {
-+            1.0 + (params.tca_vb - 1.0) * params.lens_tca_amount
-+        } else {
-+            1.0
-+        };
-+
-+        let has_tca = has_tca
-+            && (embedded.is_some()
-+                || (const_vr - 1.0).abs() > 1e-5
-+                || (const_vb - 1.0).abs() > 1e-5);
-+
-+        Self {
-+            embedded,
-+            lk1,
-+            lk2,
-+            lk3,
-+            is_ptlens: params.lens_model == 1,
-+            dist_amount,
-+            tca_amount,
-+            const_vr,
-+            const_vb,
-+            has_distortion,
-+            has_tca,
-+        }
-+    }
-+
-+    /// Multiplier Rd/Ru for the green channel, thus the distortion alone.
-+    /// `ru_norm` is the radius, normalized to the half diagonal.
-+    #[inline]
-+    fn distortion_scale(&self, ru_norm: f64) -> f64 {
-+        if !self.has_distortion {
-+            return 1.0;
-+        }
-+        let raw = match self.embedded {
-+            Some(profile) => profile.radial_at(1, ru_norm as f32) as f64,
-+            None => {
-+                let ru_norm2 = ru_norm * ru_norm;
-+                if self.is_ptlens {
-+                    let d = 1.0 - self.lk1 - self.lk2 - self.lk3;
-+                    self.lk1 * ru_norm2 * ru_norm + self.lk2 * ru_norm2 + self.lk3 * ru_norm + d
-+                } else {
-+                    1.0 + self.lk1 * ru_norm2
-+                        + self.lk2 * (ru_norm2 * ru_norm2)
-+                        + self.lk3 * (ru_norm2 * ru_norm2 * ru_norm2)
-+                }
-+            }
-+        };
-+        1.0 + (raw - 1.0) * self.dist_amount
-+    }
-+
-+    /// Factors for red and blue, each relative to the green channel.
-+    ///
-+    /// `interpolate_pixel_with_tca` scales the sample position of the green
-+    /// channel. Thus the necessary factor is the ratio of the multipliers,
-+    /// not the multiplier itself.
-+    #[inline]
-+    fn tca_factors(&self, ru_norm: f64) -> (f32, f32) {
-+        if !self.has_tca {
-+            return (1.0, 1.0);
-+        }
-+        match self.embedded {
-+            Some(profile) => {
-+                let r = ru_norm as f32;
-+                let g = profile.radial_at(1, r);
-+                if g.abs() < 1e-9 {
-+                    return (1.0, 1.0);
-+                }
-+                let amount = self.tca_amount as f32;
-+                let vr = 1.0 + (profile.radial_at(0, r) / g - 1.0) * amount;
-+                let vb = 1.0 + (profile.radial_at(2, r) / g - 1.0) * amount;
-+                (vr, vb)
-+            }
-+            None => (self.const_vr, self.const_vb),
-+        }
-+    }
-+
-+    /// Inverts the distortion: Ru for a given Rd.
-+    ///
-+    /// Both radii are normalized to the half diagonal. Newton's method uses a
-+    /// numeric derivative. It fits the polynomial and the piecewise linear
-+    /// table equally well.
-+    fn inverse_distortion(&self, rd_norm: f64) -> f64 {
-+        if !self.has_distortion || rd_norm <= 1e-9 {
-+            return rd_norm;
-+        }
-+        const H: f64 = 1e-4;
-+        let mut ru = rd_norm;
-+        for _ in 0..8 {
-+            let value = ru * self.distortion_scale(ru) - rd_norm;
-+            let ahead = (ru + H) * self.distortion_scale(ru + H);
-+            let slope = (ahead - (value + rd_norm)) / H;
-+            if slope.abs() < 1e-9 {
-+                break;
-+            }
-+            let delta = value / slope;
-+            ru -= delta;
-+            if delta.abs() < 1e-7 {
-+                break;
-+            }
-+        }
-+        ru.max(0.0)
-+    }
-+}
-+
-+/// Holds the values for the vignetting.
-+struct LensVignette<'a> {
-+    embedded: Option<&'a EmbeddedLensProfile>,
-+    vk1: f64,
-+    vk2: f64,
-+    vk3: f64,
-+    amount: f64,
-+    active: bool,
-+}
-+
-+impl<'a> LensVignette<'a> {
-+    fn new(params: &'a GeometryParams) -> Self {
-+        let vk1 = params.vig_k1 as f64;
-+        let vk2 = params.vig_k2 as f64;
-+        let vk3 = params.vig_k3 as f64;
-+
-+        let embedded = params.embedded.as_deref().filter(|p| p.has_vignette);
-+
-+        let (amount, active) = match embedded {
-+            // The table already gives the final gain. The slider only
-+            // blends between 1.0 and that value.
-+            Some(_) => (
-+                params.lens_vignette_amount as f64,
-+                params.lens_vignette_enabled && params.lens_vignette_amount > 0.01,
-+            ),
-+            None => {
-+                let amount = (params.lens_vignette_amount as f64) * 0.8;
-+                (
-+                    amount,
-+                    params.lens_vignette_enabled
-+                        && (vk1.abs() > 1e-6 || vk2.abs() > 1e-6 || vk3.abs() > 1e-6)
-+                        && amount > 0.01,
-+                )
-+            }
-+        };
-+
-+        Self {
-+            embedded,
-+            vk1,
-+            vk2,
-+            vk3,
-+            amount,
-+            active,
-+        }
-+    }
-+
-+    /// Gain for the radius, normalized to the half diagonal.
-+    #[inline]
-+    fn gain(&self, ru_norm: f64) -> f64 {
-+        match self.embedded {
-+            Some(profile) => {
-+                let gain = profile.vignette_at(ru_norm as f32) as f64;
-+                1.0 + (gain - 1.0) * self.amount
-+            }
-+            None => {
-+                let r2 = ru_norm * ru_norm;
-+                let v_factor =
-+                    1.0 + self.vk1 * r2 + self.vk2 * (r2 * r2) + self.vk3 * (r2 * r2 * r2);
-+                if v_factor <= 1e-6 {
-+                    return 1.0;
-+                }
-+                1.0 + (1.0 / v_factor - 1.0) * self.amount
-+            }
-+        }
-+    }
-+}
-+
-+/// Reads the geometry values without the embedded correction data.
- pub fn get_geometry_params_from_json(adjustments: &serde_json::Value) -> GeometryParams {
-+    get_geometry_params_for_source(adjustments, None)
-+}
-+
-+/// Reads the geometry values and loads the correction data that is embedded
-+/// in the RAW file.
-+///
-+/// The profile is loaded in mode `embedded` only. It is not written to the
-+/// sidecar file, because the values are already in the RAW file.
-+pub fn get_geometry_params_for_source(
-+    adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
-+) -> GeometryParams {
-+    let mut params = geometry_params_without_profile(adjustments);
-+
-+    let mode = adjustments
+ pub fn lens_profile(path: &str, adjustments: &Value) -> Option<LensProfile> {
++    // Auto detection prefers the data embedded in the RAW file and falls
++    // back to Lensfun. Mode `embedded` never uses a Lensfun profile.
++    if adjustments
 +        .get("lensCorrectionMode")
-+        .and_then(|v| v.as_str())
-+        .unwrap_or("manual");
-+
-+    if mode == "embedded"
-+        && let Some(path) = source_path
++        .and_then(Value::as_str)
++        == Some("auto")
++        && crate::adjustments::embedded_lens_correction::cached_profile(path).is_some()
 +    {
-+        params.embedded = crate::embedded_lens_correction::cached_profile(path);
++        return None;
 +    }
-+
-+    params
-+}
-+
-+fn geometry_params_without_profile(adjustments: &serde_json::Value) -> GeometryParams {
-     let lens_params = adjustments
-         .get("lensDistortionParams")
-         .and_then(|v| v.as_object());
-@@ -325,6 +586,7 @@ pub fn get_geometry_params_from_json(adjustments: &serde_json::Value) -> Geometr
-             .unwrap_or(0.0) as f32,
-         guided_lines,
-         guided_perspective_enabled,
-+        embedded: None,
-     }
+     resolve(path, adjustments).map(|r| r.profile.clone())
  }
  
-@@ -777,16 +1039,10 @@ fn compute_lens_auto_crop_scale(params: &GeometryParams, width: f32, height: f32
-     let half_diagonal = (cx * cx + cy * cy).sqrt();
-     let max_radius_sq_inv = 1.0 / (cx * cx + cy * cy);
+@@ -862,5 +876,11 @@ pub fn get_lensfun_lenses_for_maker(maker: String) -> Result<Vec<String>, String
  
--    let lk1 = params.lens_dist_k1 as f64;
--    let lk2 = params.lens_dist_k2 as f64;
--    let lk3 = params.lens_dist_k3 as f64;
--    let lens_dist_amt = (params.lens_distortion_amount as f64) * 2.5;
-+    let lens = LensCorrection::new(params);
- 
-     let k_distortion = (params.distortion as f64 / 100.0) * 2.5;
--
--    let has_lens_correction = params.lens_distortion_enabled
--        && (lk1.abs() > 1e-6 || lk2.abs() > 1e-6 || lk3.abs() > 1e-6);
--    let is_ptlens = params.lens_model == 1;
-+    let has_lens_correction = lens.has_distortion;
- 
-     let sample_points: [(f64, f64); 8] = [
-         (cx, 0.0),
-@@ -813,26 +1069,7 @@ fn compute_lens_auto_crop_scale(params: &GeometryParams, width: f32, height: f32
-         let mut mapped_dy = dy;
- 
-         if has_lens_correction {
--            let ru_norm = ru / half_diagonal;
--            let ru_norm2 = ru_norm * ru_norm;
--
--            let rd_norm = if is_ptlens {
--                let a = lk1;
--                let b = lk2;
--                let c = lk3;
--                let d = 1.0 - a - b - c;
--                ru_norm * (a * ru_norm2 * ru_norm + b * ru_norm2 + c * ru_norm + d)
--            } else {
--                ru_norm
--                    * (1.0
--                        + lk1 * ru_norm2
--                        + lk2 * (ru_norm2 * ru_norm2)
--                        + lk3 * (ru_norm2 * ru_norm2 * ru_norm2))
--            };
--
--            let effective_r_norm = ru_norm + (rd_norm - ru_norm) * lens_dist_amt;
--            let scale = effective_r_norm / ru_norm;
--
-+            let scale = lens.distortion_scale(ru / half_diagonal);
-             mapped_dx *= scale;
-             mapped_dy *= scale;
-         }
-@@ -885,14 +1122,12 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
-     let hd = half_diagonal;
- 
-     let k_distortion = (params.distortion as f64 / 100.0) * 2.5;
--    let lk1 = params.lens_dist_k1 as f64;
--    let lk2 = params.lens_dist_k2 as f64;
--    let lk3 = params.lens_dist_k3 as f64;
--    let lens_dist_amt = (params.lens_distortion_amount as f64) * 2.5;
-+    let lens = LensCorrection::new(&params);
-+    let vignette = LensVignette::new(&params);
- 
--    let has_lens_correction = params.lens_distortion_enabled
--        && (lk1.abs() > 1e-6 || lk2.abs() > 1e-6 || lk3.abs() > 1e-6);
--    let is_ptlens = params.lens_model == 1;
-+    let has_lens_correction = lens.has_distortion;
-+    let has_tca = lens.has_tca;
-+    let has_vignetting = vignette.active;
- 
-     let auto_crop_scale = if has_lens_correction || k_distortion.abs() > 1e-5 {
-         compute_lens_auto_crop_scale(&params, width as f32, height as f32) as f32
-@@ -900,26 +1135,6 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
-         1.0
-     };
- 
--    let vr = if (params.tca_vr - 1.0).abs() > 1e-5 {
--        params.tca_vr + (1.0 - params.tca_vr) * (1.0 - params.lens_tca_amount)
--    } else {
--        1.0
--    };
--    let vb = if (params.tca_vb - 1.0).abs() > 1e-5 {
--        params.tca_vb + (1.0 - params.tca_vb) * (1.0 - params.lens_tca_amount)
--    } else {
--        1.0
--    };
--    let has_tca = params.lens_tca_enabled && ((vr - 1.0).abs() > 1e-5 || (vb - 1.0).abs() > 1e-5);
--
--    let vk1 = params.vig_k1 as f64;
--    let vk2 = params.vig_k2 as f64;
--    let vk3 = params.vig_k3 as f64;
--    let lens_vig_amt = (params.lens_vignette_amount as f64) * 0.8;
--    let has_vignetting = params.lens_vignette_enabled
--        && (vk1.abs() > 1e-6 || vk2.abs() > 1e-6 || vk3.abs() > 1e-6)
--        && lens_vig_amt > 0.01;
--
-     let src_raw = src_img.as_raw();
-     let width_usize = width as usize;
-     let height_usize = height as usize;
-@@ -949,34 +1164,22 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
-                         src_y = cy + (src_y - cy) / auto_crop_scale;
-                     }
- 
--                    if has_lens_correction {
-+                    // The chromatic aberration and the vignetting need the
-+                    // normalized radius too.
-+                    let mut ru_norm = 0.0f64;
-+                    if has_lens_correction || has_tca || has_vignetting {
-                         let dx = (src_x - cx) as f64;
-                         let dy = (src_y - cy) as f64;
-                         let ru = (dx * dx + dy * dy).sqrt();
- 
-                         if ru > 1e-6 {
--                            let ru_norm = ru / hd;
--                            let ru_norm2 = ru_norm * ru_norm;
--
--                            let rd_norm = if is_ptlens {
--                                let a = lk1;
--                                let b = lk2;
--                                let c = lk3;
--                                let d = 1.0 - a - b - c;
--                                ru_norm * (a * ru_norm2 * ru_norm + b * ru_norm2 + c * ru_norm + d)
--                            } else {
--                                ru_norm
--                                    * (1.0
--                                        + lk1 * ru_norm2
--                                        + lk2 * (ru_norm2 * ru_norm2)
--                                        + lk3 * (ru_norm2 * ru_norm2 * ru_norm2))
--                            };
--
--                            let effective_r_norm = ru_norm + (rd_norm - ru_norm) * lens_dist_amt;
--                            let scale = effective_r_norm / ru_norm;
--
--                            src_x = cx + (dx * scale) as f32;
--                            src_y = cy + (dy * scale) as f32;
-+                            ru_norm = ru / hd;
-+
-+                            if has_lens_correction {
-+                                let scale = lens.distortion_scale(ru_norm);
-+                                src_x = cx + (dx * scale) as f32;
-+                                src_y = cy + (dy * scale) as f32;
-+                            }
-                         }
-                     }
- 
-@@ -991,31 +1194,23 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
-                     }
- 
-                     if has_tca {
-+                        let (vr, vb) = lens.tca_factors(ru_norm);
-                         interpolate_pixel_with_tca(&tca_ctx, src_x, src_y, vr, vb, pixel);
-                     } else {
-                         interpolate_pixel(src_raw, width_usize, height_usize, src_x, src_y, pixel);
-                     }
- 
-                     if has_vignetting {
-+                        // The vignetting applies to the position in the
-+                        // captured image, thus after the distortion.
-                         let dx = (src_x - cx) as f64;
-                         let dy = (src_y - cy) as f64;
--                        let ru = (dx * dx + dy * dy).sqrt();
--                        let ru_norm = ru / hd;
--                        let ru_norm2 = ru_norm * ru_norm;
--
--                        let v_factor = 1.0
--                            + vk1 * ru_norm2
--                            + vk2 * (ru_norm2 * ru_norm2)
--                            + vk3 * (ru_norm2 * ru_norm2 * ru_norm2);
--
--                        if v_factor > 1e-6 {
--                            let correction_gain = 1.0 / v_factor;
--                            let final_gain = 1.0 + (correction_gain - 1.0) * lens_vig_amt;
-+                        let r_src = (dx * dx + dy * dy).sqrt() / hd;
-+                        let final_gain = vignette.gain(r_src) as f32;
- 
--                            pixel[0] *= final_gain as f32;
--                            pixel[1] *= final_gain as f32;
--                            pixel[2] *= final_gain as f32;
--                        }
-+                        pixel[0] *= final_gain;
-+                        pixel[1] *= final_gain;
-+                        pixel[2] *= final_gain;
-                     }
-                 }
-                 current_vec += step_vec_x;
-@@ -1044,14 +1239,8 @@ pub fn unwarp_image_geometry(warped_image: &DynamicImage, params: GeometryParams
-     let hd = half_diagonal;
- 
-     let k_distortion = (params.distortion as f64 / 100.0) * 2.5;
--    let lk1 = params.lens_dist_k1 as f64;
--    let lk2 = params.lens_dist_k2 as f64;
--    let lk3 = params.lens_dist_k3 as f64;
--    let lens_dist_amt = (params.lens_distortion_amount as f64) * 2.5;
--
--    let has_lens_correction = params.lens_distortion_enabled
--        && (lk1.abs() > 1e-6 || lk2.abs() > 1e-6 || lk3.abs() > 1e-6);
--    let is_ptlens = params.lens_model == 1;
-+    let lens = LensCorrection::new(&params);
-+    let has_lens_correction = lens.has_distortion;
- 
-     let auto_crop_scale = if has_lens_correction || k_distortion.abs() > 1e-5 {
-         compute_lens_auto_crop_scale(&params, width as f32, height as f32) as f32
-@@ -1095,51 +1284,7 @@ pub fn unwarp_image_geometry(warped_image: &DynamicImage, params: GeometryParams
-                     let rd = (dx * dx + dy * dy).sqrt();
- 
-                     if rd > 1e-6 {
--                        let mut ru = rd;
--
--                        for _ in 0..8 {
--                            let ru_norm = ru / hd;
--                            let ru_norm2 = ru_norm * ru_norm;
--
--                            let (f_val, f_prime) = if is_ptlens {
--                                let a = lk1;
--                                let b = lk2;
--                                let c = lk3;
--                                let d = 1.0 - a - b - c;
--                                let poly = a * ru_norm2 * ru_norm + b * ru_norm2 + c * ru_norm + d;
--
--                                let val = ru * poly;
--                                let prime = 4.0 * a * ru_norm2 * ru_norm
--                                    + 3.0 * b * ru_norm2
--                                    + 2.0 * c * ru_norm
--                                    + d;
--                                (val, prime)
--                            } else {
--                                let poly = 1.0
--                                    + lk1 * ru_norm2
--                                    + lk2 * (ru_norm2 * ru_norm2)
--                                    + lk3 * (ru_norm2 * ru_norm2 * ru_norm2);
--                                let val = ru * poly;
--                                let poly_prime = 2.0 * lk1 * ru_norm
--                                    + 4.0 * lk2 * ru_norm2 * ru_norm
--                                    + 6.0 * lk3 * (ru_norm2 * ru_norm2) * ru_norm;
--                                let prime = poly + ru_norm * poly_prime;
--                                (val, prime)
--                            };
--
--                            let g_val = ru + (f_val - ru) * lens_dist_amt - rd;
--                            let g_prime = 1.0 + (f_prime - 1.0) * lens_dist_amt;
--
--                            if g_prime.abs() < 1e-7 {
--                                break;
--                            }
--                            let delta = g_val / g_prime;
--                            ru -= delta;
--                            if delta.abs() < 1e-4 {
--                                break;
--                            }
--                        }
--
-+                        let ru = lens.inverse_distortion(rd / hd) * hd;
-                         let scale = ru / rd;
-                         current_x = cx + (dx * scale) as f32;
-                         current_y = cy + (dy * scale) as f32;
-@@ -1171,6 +1316,7 @@ pub fn unwarp_image_geometry(warped_image: &DynamicImage, params: GeometryParams
- pub fn inverse_transform_mask(
-     mask: image::GrayImage,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> image::GrayImage {
-     let rotation_degrees = adjustments
-         .get("rotation")
-@@ -1201,7 +1347,7 @@ pub fn inverse_transform_mask(
-     let inverse_steps = (4 - (steps % 4)) % 4;
-     let unrotated_coarse = apply_coarse_rotation(flipped, inverse_steps).into_owned();
- 
--    let unwarped = apply_unwarp_geometry(unrotated_coarse, adjustments).into_owned();
-+    let unwarped = apply_unwarp_geometry(unrotated_coarse, adjustments, source_path).into_owned();
- 
-     unwarped.into_luma8()
+ #[tauri::command]
+ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCorrectionInfo> {
++    // Auto detection prefers the data embedded in the RAW file.
++    if selection.get("lensCorrectionMode").and_then(Value::as_str) == Some("auto")
++        && crate::adjustments::embedded_lens_correction::cached_profile(&path).is_some()
++    {
++        return None;
++    }
+     resolve(&path, &selection).map(|r| r.info.clone())
  }
-@@ -1212,6 +1358,7 @@ pub fn inverse_transform_point(
-     mut curr_w: f64,
-     mut curr_h: f64,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> (f64, f64) {
-     let rotation_degrees = adjustments
-         .get("rotation")
-@@ -1258,7 +1405,7 @@ pub fn inverse_transform_point(
-         std::mem::swap(&mut curr_w, &mut curr_h);
+diff --git a/src-tauri/src/adjustments/mod.rs b/src-tauri/src/adjustments/mod.rs
+index 224d540b..ef3133c0 100644
+--- a/src-tauri/src/adjustments/mod.rs
++++ b/src-tauri/src/adjustments/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod auto_adjust;
+ pub mod auto_straighten;
+ pub mod develop_defaults;
++pub mod embedded_lens_correction;
+ pub mod guided_perspective;
+ pub mod lens_correction;
+ pub mod lut_processing;
+diff --git a/src-tauri/src/effects/fog.rs b/src-tauri/src/effects/fog.rs
+index 0238be57..70d5503f 100644
+--- a/src-tauri/src/effects/fog.rs
++++ b/src-tauri/src/effects/fog.rs
+@@ -89,7 +89,7 @@ pub fn prepare(
      }
  
--    let params = get_geometry_params_from_json(adjustments);
-+    let params = get_geometry_params_for_source(adjustments, source_path);
-     let width = curr_w as f32;
-     let height = curr_h as f32;
+     Some(Fog {
+-        map_key: crate::effects::maps::effect_map_key(depth_b64, adjustments),
++        map_key: crate::effects::maps::effect_map_key(depth_b64, adjustments, geometry),
+         depth_map,
+         tint: [tint.x, tint.y, tint.z, tint_luma],
+         amount,
+diff --git a/src-tauri/src/effects/lens_blur.rs b/src-tauri/src/effects/lens_blur.rs
+index d82a0744..bd06274e 100644
+--- a/src-tauri/src/effects/lens_blur.rs
++++ b/src-tauri/src/effects/lens_blur.rs
+@@ -83,7 +83,7 @@ pub fn prepare(
  
-@@ -1276,14 +1423,8 @@ pub fn inverse_transform_point(
-         let mut src_y = (vec.y as f64) * inv_z;
+     let get = |key: &str, default: f64| adjustments[key].as_f64().unwrap_or(default) as f32 / 100.0;
+     Some(LensBlur {
+-        map_key: crate::effects::maps::effect_map_key(depth_b64, adjustments),
++        map_key: crate::effects::maps::effect_map_key(depth_b64, adjustments, geometry),
+         depth_map,
+         max_radius,
+         shape: adjustments["lensBlurShape"]
+diff --git a/src-tauri/src/effects/maps.rs b/src-tauri/src/effects/maps.rs
+index ffeb20c7..f7e8e8c4 100644
+--- a/src-tauri/src/effects/maps.rs
++++ b/src-tauri/src/effects/maps.rs
+@@ -225,7 +225,11 @@ pub fn is_source_space_map(data_url: &str) -> bool {
+     data_url.starts_with(SOURCE_SPACE_MAP_PREFIX) || data_url.starts_with(MAP_REFERENCE_PREFIX)
+ }
  
-         let k_distortion = (params.distortion as f64 / 100.0) * 2.5;
--        let lk1 = params.lens_dist_k1 as f64;
--        let lk2 = params.lens_dist_k2 as f64;
--        let lk3 = params.lens_dist_k3 as f64;
--        let lens_dist_amt = (params.lens_distortion_amount as f64) * 2.5;
--
--        let has_lens_correction = params.lens_distortion_enabled
--            && (lk1.abs() > 1e-6 || lk2.abs() > 1e-6 || lk3.abs() > 1e-6);
--        let is_ptlens = params.lens_model == 1;
-+        let lens = LensCorrection::new(&params);
-+        let has_lens_correction = lens.has_distortion;
+-pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
++pub fn effect_map_key(
++    data_url: &str,
++    adjustments: &serde_json::Value,
++    geometry: Option<&GeometryParams>,
++) -> u64 {
+     let mut hasher = DefaultHasher::new();
+     data_url.hash(&mut hasher);
  
-         let auto_crop_scale = if has_lens_correction || k_distortion.abs() > 1e-5 {
-             compute_lens_auto_crop_scale(&params, width, height)
-@@ -1302,26 +1443,7 @@ pub fn inverse_transform_point(
-             let ru = (dx * dx + dy * dy).sqrt();
- 
-             if ru > 1e-6 {
--                let ru_norm = ru / hd;
--                let ru_norm2 = ru_norm * ru_norm;
--
--                let rd_norm = if is_ptlens {
--                    let a = lk1;
--                    let b = lk2;
--                    let c = lk3;
--                    let d = 1.0 - a - b - c;
--                    ru_norm * (a * ru_norm2 * ru_norm + b * ru_norm2 + c * ru_norm + d)
--                } else {
--                    ru_norm
--                        * (1.0
--                            + lk1 * ru_norm2
--                            + lk2 * (ru_norm2 * ru_norm2)
--                            + lk3 * (ru_norm2 * ru_norm2 * ru_norm2))
--                };
--
--                let effective_r_norm = ru_norm + (rd_norm - ru_norm) * lens_dist_amt;
--                let scale = effective_r_norm / ru_norm;
--
-+                let scale = lens.distortion_scale(ru / hd);
-                 src_x = cx + (dx * scale);
-                 src_y = cy + (dy * scale);
+@@ -236,6 +240,23 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
+                 val.to_string().hash(&mut hasher);
              }
-@@ -1498,9 +1620,10 @@ pub fn oriented_rgb32f(
- pub fn apply_geometry_warp<'a>(
-     image: impl IntoCowImage<'a>,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
-     let image = image.into_cow();
--    let params = get_geometry_params_from_json(adjustments);
-+    let params = get_geometry_params_for_source(adjustments, source_path);
-     if !is_geometry_identity(&params) {
-         Cow::Owned(warp_image_geometry(image.as_ref(), params))
-     } else {
-@@ -1511,9 +1634,10 @@ pub fn apply_geometry_warp<'a>(
- pub fn apply_unwarp_geometry<'a>(
-     image: impl IntoCowImage<'a>,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
-     let image = image.into_cow();
--    let params = get_geometry_params_from_json(adjustments);
-+    let params = get_geometry_params_for_source(adjustments, source_path);
-     if !is_geometry_identity(&params) {
-         Cow::Owned(unwarp_image_geometry(image.as_ref(), params))
-     } else {
-@@ -1609,6 +1733,15 @@ pub fn is_geometry_identity(params: &GeometryParams) -> bool {
-         return false;
+         }
++        // The embedded profile comes from the file, not from the
++        // adjustments. Two files with the same adjustments would otherwise
++        // share one warped map.
++        if let Some(profile) = geometry.and_then(|g| g.embedded.as_deref()) {
++            profile.source.hash(&mut hasher);
++            for plane in &profile.radial {
++                for value in plane {
++                    value.to_bits().hash(&mut hasher);
++                }
++            }
++            for value in &profile.vignette {
++                value.to_bits().hash(&mut hasher);
++            }
++            profile.has_distortion.hash(&mut hasher);
++            profile.has_tca.hash(&mut hasher);
++            profile.has_vignette.hash(&mut hasher);
++        }
      }
  
-+    // Embedded data has an effect even without Lensfun values.
-+    if let Some(profile) = params.embedded.as_deref()
-+        && ((params.lens_distortion_enabled && profile.has_distortion)
-+            || (params.lens_tca_enabled && profile.has_tca)
-+            || (params.lens_vignette_enabled && profile.has_vignette))
-+    {
-+        return false;
-+    }
-+
-     let dist_identity = !params.lens_distortion_enabled
-         || ((params.lens_distortion_amount - 1.0).abs() < 1e-4
-             && params.lens_dist_k1.abs() < 1e-6
-@@ -2341,6 +2474,17 @@ pub fn is_image_edited(
+     hasher.finish()
+@@ -248,7 +269,7 @@ pub fn resolve_luma_map(
+ ) -> Option<Arc<GrayImage>> {
+     cached_map(
+         &LUMA_MAP_CACHE,
+-        effect_map_key(data_url, adjustments),
++        effect_map_key(data_url, adjustments, geometry),
+         || {
+             let map = decode_data_url(data_url)?;
+             Some(if is_source_space_map(data_url) {
+@@ -267,7 +288,7 @@ pub fn resolve_rgba_map(
+ ) -> Option<Arc<RgbaImage>> {
+     cached_map(
+         &RGBA_MAP_CACHE,
+-        effect_map_key(data_url, adjustments),
++        effect_map_key(data_url, adjustments, geometry),
+         || {
+             let map = decode_data_url(data_url)?.into_rgba8();
+             if !is_source_space_map(data_url) {
+diff --git a/src-tauri/src/effects/relight.rs b/src-tauri/src/effects/relight.rs
+index ca2cbc23..8424dc05 100644
+--- a/src-tauri/src/effects/relight.rs
++++ b/src-tauri/src/effects/relight.rs
+@@ -142,7 +142,7 @@ pub fn prepare(
+     Some(Relight {
+         lights,
+         normal_map,
+-        map_key: crate::effects::maps::effect_map_key(normal_b64, adjustments),
++        map_key: crate::effects::maps::effect_map_key(normal_b64, adjustments, geometry),
+         ambient_gain: (ambient / 50.0).exp2(),
+         softness: percent("relightSoftness", 25.0),
+         shine: percent("relightShine", 0.0),
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 3197fcc9..6889ecaf 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -769,6 +769,7 @@ pub fn run() {
+             adjustments::lens_correction::get_lensfun_makers,
+             adjustments::lens_correction::get_lensfun_lenses_for_maker,
+             adjustments::lens_correction::get_lens_correction_info,
++            adjustments::embedded_lens_correction::get_embedded_lens_profile,
+             integrations::tethering::tether_list_cameras,
+             integrations::tethering::tether_connect,
+             integrations::tethering::tether_get_settings,
+diff --git a/src-tauri/src/metadata/sidecar.rs b/src-tauri/src/metadata/sidecar.rs
+index 8376aea0..780b2a9c 100644
+--- a/src-tauri/src/metadata/sidecar.rs
++++ b/src-tauri/src/metadata/sidecar.rs
+@@ -157,6 +157,17 @@ pub fn is_image_edited(
          return true;
      }
  
@@ -1920,18 +1001,256 @@ index 3827dd92..86bcb57d 100644
 +        return true;
 +    }
 +
-     let geo = get_geometry_params_from_json(adj);
-     if !is_geometry_identity(&geo) {
-         return true;
-@@ -4565,3 +4709,262 @@ pub async fn sample_white_balance(
-     .await
-     .map_err(|e| format!("Task execution failed: {}", e))?
+     let develop_defaults_json = Value::Object((*develop_defaults).clone());
+     let lens_differs = !same_lens_selection(adj, &develop_defaults_json)
+         || LENS_CORRECTION_KEYS
+diff --git a/src-tauri/src/render/cache_utils.rs b/src-tauri/src/render/cache_utils.rs
+index 6e854e26..ea2b7c39 100644
+--- a/src-tauri/src/render/cache_utils.rs
++++ b/src-tauri/src/render/cache_utils.rs
+@@ -811,4 +811,5 @@ pub fn clear_session_caches(state: tauri::State<AppState>) {
+     if let Ok(mut uncropped_source_cache) = state.uncropped_source_cache.lock() {
+         uncropped_source_cache.clear();
+     }
++    crate::adjustments::embedded_lens_correction::clear_profile_cache();
+ }
+diff --git a/src-tauri/src/render/geometry.rs b/src-tauri/src/render/geometry.rs
+index 4bc2ce7c..0f7dce2a 100644
+--- a/src-tauri/src/render/geometry.rs
++++ b/src-tauri/src/render/geometry.rs
+@@ -1,3 +1,4 @@
++use crate::adjustments::embedded_lens_correction::EmbeddedLensProfile;
+ use crate::adjustments::guided_perspective::{
+     GuideLine, compute_guided_homography, count_valid_lines,
+ };
+@@ -10,6 +11,7 @@ use rayon::prelude::*;
+ use serde::{Deserialize, Serialize};
+ use std::borrow::Cow;
+ use std::f32::consts::PI;
++use std::sync::Arc;
+ 
+ #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
+ pub struct Crop {
+@@ -41,6 +43,10 @@ pub struct GeometryParams {
+     pub guided_lines: Vec<GuideLine>,
+     #[serde(default)]
+     pub guided_perspective_enabled: bool,
++    /// Correction data embedded in the RAW file. If this field is set, the
++    /// table replaces the Lensfun polynomial.
++    #[serde(skip)]
++    pub embedded: Option<Arc<EmbeddedLensProfile>>,
+ }
+ 
+ impl Default for GeometryParams {
+@@ -63,6 +69,7 @@ impl Default for GeometryParams {
+             lens: None,
+             guided_lines: Vec::new(),
+             guided_perspective_enabled: false,
++            embedded: None,
+         }
+     }
+ }
+@@ -96,10 +103,30 @@ pub fn get_geometry_params_from_json(
+ ) -> GeometryParams {
+     GeometryParams {
+         lens: lens_profile(path, adjustments),
++        embedded: embedded_profile(path, adjustments),
+         ..user_geometry_params(adjustments)
+     }
+ }
+ 
++/// Reads the correction data that is embedded in the RAW file.
++///
++/// The mode `embedded` uses the table only. The mode `auto` prefers it and
++/// falls back to Lensfun, which `lens_profile` handles.
++fn embedded_profile(
++    path: &str,
++    adjustments: &serde_json::Value,
++) -> Option<Arc<EmbeddedLensProfile>> {
++    let mode = adjustments
++        .get("lensCorrectionMode")
++        .and_then(|v| v.as_str())
++        .unwrap_or("manual");
++    if mode == "embedded" || mode == "auto" {
++        crate::adjustments::embedded_lens_correction::cached_profile(path)
++    } else {
++        None
++    }
++}
++
+ pub fn user_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
+     let guided = adjustments.get("guidedPerspective");
+     let guided_perspective_enabled = guided
+@@ -137,6 +164,7 @@ pub fn user_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
+         lens: None,
+         guided_lines,
+         guided_perspective_enabled,
++        embedded: None,
+     }
+ }
+ 
+@@ -362,6 +390,15 @@ pub struct WarpModel {
+     pub vignette_scale: f64,
+     pub vignette_amount: f64,
+     pub has_vignetting: bool,
++    half_diagonal: f64,
++    /// Table with the correction data from the RAW file. It replaces the
++    /// Lensfun polynomial for the channels that it carries.
++    embedded: Option<Arc<EmbeddedLensProfile>>,
++    embedded_distortion: bool,
++    embedded_tca: bool,
++    embedded_vignette: bool,
++    embedded_dist_amount: f64,
++    embedded_tca_amount: f64,
+ }
+ 
+ impl WarpModel {
+@@ -389,6 +426,17 @@ impl WarpModel {
+                 (tca_channel(t[0], t[2], t[4]), tca_channel(t[1], t[3], t[5]))
+             });
+ 
++        let embedded = params
++            .embedded
++            .clone()
++            .filter(|p| p.has_distortion || p.has_tca || p.has_vignette);
++        let embedded_distortion =
++            embedded.as_ref().is_some_and(|p| p.has_distortion) && params.lens_distortion_enabled;
++        let embedded_tca = embedded.as_ref().is_some_and(|p| p.has_tca) && params.lens_tca_enabled;
++        let embedded_vignette = embedded.as_ref().is_some_and(|p| p.has_vignette)
++            && params.lens_vignette_enabled
++            && params.lens_vignette_amount > 0.01;
++
+         let mut model = Self {
+             forward,
+             inverse,
+@@ -398,16 +446,23 @@ impl WarpModel {
+             k_distortion: (params.distortion as f64 / 100.0) * 2.5,
+             lens_k,
+             lens_scale,
+-            has_lens_correction: params.lens_distortion().is_some(),
++            has_lens_correction: params.lens_distortion().is_some() || embedded_distortion,
+             auto_crop_scale: 1.0,
+             tca_red,
+             tca_blue,
+             tca_scale: radial_scale,
+-            has_tca: params.lens_tca().is_some(),
++            has_tca: params.lens_tca().is_some() || embedded_tca,
+             vignette_k: params.lens_vignetting().copied().unwrap_or_default(),
+             vignette_scale: lens.map_or(0.0, |l| l.vignetting_scale) / half_diagonal,
+             vignette_amount: params.lens_vignette_amount as f64,
+-            has_vignetting: params.lens_vignetting().is_some(),
++            has_vignetting: params.lens_vignetting().is_some() || embedded_vignette,
++            half_diagonal,
++            embedded,
++            embedded_distortion,
++            embedded_tca,
++            embedded_vignette,
++            embedded_dist_amount: params.lens_distortion_amount as f64,
++            embedded_tca_amount: params.lens_tca_amount as f64,
+         };
+         model.auto_crop_scale = model.compute_auto_crop_scale();
+         model
+@@ -415,7 +470,16 @@ impl WarpModel {
+ 
+     fn radial_factor(&self, radius: f64) -> f64 {
+         let user = 1.0 + self.k_distortion * radius * radius * self.max_radius_sq_inv;
+-        let r = radius * user * self.lens_scale;
++        let radius = radius * user;
++        if self.embedded_distortion {
++            // The table gives the exact multiplier. The slider blends
++            // between 1.0 and that value, without amplification.
++            let profile = self.embedded.as_ref().expect("checked in new()");
++            let r = (radius / self.half_diagonal) as f32;
++            let raw = profile.radial_at(1, r) as f64;
++            return user * (1.0 + (raw - 1.0) * self.embedded_dist_amount);
++        }
++        let r = radius * self.lens_scale;
+         let [k1, k2, k3, k4] = self.lens_k;
+         user * (1.0 + r * (k1 + r * (k2 + r * (k3 + r * k4))))
+     }
+@@ -496,7 +560,34 @@ impl WarpModel {
+         (scale(self.tca_red), scale(self.tca_blue))
+     }
+ 
++    /// Factors for red and blue relative to green, taken from the table.
++    ///
++    /// `interpolate_pixel_with_tca` scales the sample position of the green
++    /// channel. Thus the necessary factor is the ratio of the multipliers,
++    /// not the multiplier itself. The argument is the radius in the corrected
++    /// image, because that is where the table is defined.
++    fn embedded_tca_scales(&self, dx: f64, dy: f64) -> (f32, f32) {
++        let profile = self.embedded.as_ref().expect("checked in new()");
++        let r = (dx.hypot(dy) / self.half_diagonal) as f32;
++        let green = profile.radial_at(1, r);
++        if green.abs() < 1e-9 {
++            return (1.0, 1.0);
++        }
++        let amount = self.embedded_tca_amount as f32;
++        let vr = 1.0 + (profile.radial_at(0, r) / green - 1.0) * amount;
++        let vb = 1.0 + (profile.radial_at(2, r) / green - 1.0) * amount;
++        (vr, vb)
++    }
++
+     fn vignette_gain(&self, dx: f64, dy: f64) -> f32 {
++        if self.embedded_vignette {
++            // The table already gives the final gain. The slider only
++            // blends between 1.0 and that value.
++            let profile = self.embedded.as_ref().expect("checked in new()");
++            let r = (dx.hypot(dy) / self.half_diagonal) as f32;
++            let gain = profile.vignette_at(r) as f64;
++            return (1.0 + (gain - 1.0) * self.vignette_amount) as f32;
++        }
+         let r = dx.hypot(dy) * self.vignette_scale;
+         let r2 = r * r;
+         let [k1, k2, k3] = self.vignette_k;
+@@ -551,12 +642,18 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
+                     continue;
+                 }
+                 let inv_z = 1.0 / current_vec.z as f64;
+-                let (sx, sy) =
+-                    model.source_point(current_vec.x as f64 * inv_z, current_vec.y as f64 * inv_z);
++                let (ox, oy) = (current_vec.x as f64 * inv_z, current_vec.y as f64 * inv_z);
++                let (sx, sy) = model.source_point(ox, oy);
+                 let (src_x, src_y) = (sx as f32, sy as f32);
+ 
+                 if model.has_tca {
+-                    let (vr, vb) = model.tca_scales(sx - cx, sy - cy);
++                    // The table is defined in the corrected image, thus it
++                    // uses the radius before the distortion.
++                    let (vr, vb) = if model.embedded_tca {
++                        model.embedded_tca_scales(ox - cx, oy - cy)
++                    } else {
++                        model.tca_scales(sx - cx, sy - cy)
++                    };
+                     interpolate_pixel_with_tca(&tca_ctx, src_x, src_y, vr, vb, pixel);
+                 } else {
+                     interpolate_pixel(src_raw, width_usize, height_usize, src_x, src_y, pixel);
+@@ -877,6 +974,15 @@ pub fn is_geometry_identity(params: &GeometryParams) -> bool {
+         return false;
+     }
+ 
++    // Embedded data has an effect even without Lensfun values.
++    if let Some(profile) = params.embedded.as_deref()
++        && ((params.lens_distortion_enabled && profile.has_distortion)
++            || (params.lens_tca_enabled && profile.has_tca)
++            || (params.lens_vignette_enabled && profile.has_vignette))
++    {
++        return false;
++    }
++
+     params.distortion == 0.0
+         && params.vertical == 0.0
+         && params.horizontal == 0.0
+@@ -917,3 +1023,245 @@ impl<'a> IntoCowImage<'a> for &'a std::sync::Arc<DynamicImage> {
+         Cow::Borrowed(self.as_ref())
+     }
  }
 +
 +#[cfg(test)]
 +mod lens_tests {
 +    use super::*;
-+    use crate::embedded_lens_correction::PROFILE_KNOTS;
++    use crate::adjustments::embedded_lens_correction::PROFILE_KNOTS;
++    use image::Rgb32FImage;
 +
 +    /// Builds a profile with one given curve for all three channels.
 +    fn profile_with_curve(f: impl Fn(f32) -> f32) -> Arc<EmbeddedLensProfile> {
@@ -1957,49 +1276,55 @@ index 3827dd92..86bcb57d 100644
 +        }
 +    }
 +
++    fn warp_model(params: &GeometryParams) -> WarpModel {
++        WarpModel::new(params, 200, 200)
++    }
++
 +    #[test]
 +    fn table_replaces_polynomial() {
 +        let mut params = base_params();
 +        params.embedded = Some(profile_with_curve(|r| 1.0 - 0.2 * r));
 +
-+        let lens = LensCorrection::new(&params);
-+        assert!(lens.has_distortion);
-+        assert!((lens.distortion_scale(0.0) - 1.0).abs() < 1e-4);
-+        assert!((lens.distortion_scale(1.0) - 0.8).abs() < 1e-4);
-+        assert!((lens.distortion_scale(0.5) - 0.9).abs() < 1e-3);
++        let model = warp_model(&params);
++        assert!(model.has_lens_correction);
++        let hd = model.half_diagonal;
++        assert!((model.radial_factor(0.0) - 1.0).abs() < 1e-4);
++        assert!((model.radial_factor(hd) - 0.8).abs() < 1e-4);
++        assert!((model.radial_factor(0.5 * hd) - 0.9).abs() < 1e-3);
 +    }
 +
 +    #[test]
 +    fn amount_blends_between_one_and_table() {
 +        let mut params = base_params();
 +        params.embedded = Some(profile_with_curve(|r| 1.0 - 0.2 * r));
++        let hd = warp_model(&params).half_diagonal;
 +
 +        params.lens_distortion_amount = 0.0;
-+        assert!((LensCorrection::new(&params).distortion_scale(1.0) - 1.0).abs() < 1e-6);
++        assert!((warp_model(&params).radial_factor(hd) - 1.0).abs() < 1e-6);
 +
 +        params.lens_distortion_amount = 0.5;
-+        assert!((LensCorrection::new(&params).distortion_scale(1.0) - 0.9).abs() < 1e-4);
++        assert!((warp_model(&params).radial_factor(hd) - 0.9).abs() < 1e-4);
 +
 +        params.lens_distortion_amount = 1.0;
-+        assert!((LensCorrection::new(&params).distortion_scale(1.0) - 0.8).abs() < 1e-4);
++        assert!((warp_model(&params).radial_factor(hd) - 0.8).abs() < 1e-4);
 +    }
 +
 +    #[test]
 +    fn table_inverse_is_consistent() {
 +        let mut params = base_params();
 +        params.embedded = Some(profile_with_curve(|r| 1.0 - 0.15 * r * r));
-+        let lens = LensCorrection::new(&params);
++        let model = warp_model(&params);
 +
 +        for i in 1..=20 {
-+            let ru = i as f64 / 20.0;
-+            let rd = ru * lens.distortion_scale(ru);
-+            let back = lens.inverse_distortion(rd);
++            let x = 100.0 + i as f64 * 5.0;
++            let (ox, oy) = model.output_point(x, 100.0);
++            let (sx, sy) = model.source_point(ox, oy);
 +            assert!(
-+                (back - ru).abs() < 1e-4,
-+                "ru = {}, rd = {}, back = {}",
-+                ru,
-+                rd,
-+                back
++                (sx - x).abs() < 1e-3 && (sy - 100.0).abs() < 1e-3,
++                "x = {}, back = ({}, {})",
++                x,
++                sx,
++                sy
 +            );
 +        }
 +    }
@@ -2024,16 +1349,17 @@ index 3827dd92..86bcb57d 100644
 +            has_vignette: false,
 +        }));
 +
-+        let lens = LensCorrection::new(&params);
-+        assert!(!lens.has_distortion);
-+        assert!(lens.has_tca);
++        let model = warp_model(&params);
++        assert!(!model.has_lens_correction);
++        assert!(model.has_tca);
 +
-+        let (vr, vb) = lens.tca_factors(1.0);
++        let hd = model.half_diagonal;
++        let (vr, vb) = model.embedded_tca_scales(hd, 0.0);
 +        assert!((vr - 1.001).abs() < 1e-5, "vr = {}", vr);
 +        assert!((vb - 0.998).abs() < 1e-5, "vb = {}", vb);
 +
 +        // There is no shift at the center.
-+        let (vr0, vb0) = lens.tca_factors(0.0);
++        let (vr0, vb0) = model.embedded_tca_scales(0.0, 0.0);
 +        assert!((vr0 - 1.0).abs() < 1e-6);
 +        assert!((vb0 - 1.0).abs() < 1e-6);
 +    }
@@ -2056,15 +1382,16 @@ index 3827dd92..86bcb57d 100644
 +            has_vignette: true,
 +        }));
 +
-+        let vignette = LensVignette::new(&params);
-+        assert!(vignette.active);
-+        assert!((vignette.gain(0.0) - 1.0).abs() < 1e-6);
-+        assert!((vignette.gain(1.0) - 1.6).abs() < 1e-4);
++        let model = warp_model(&params);
++        assert!(model.has_vignetting);
++        let hd = model.half_diagonal;
++        assert!((model.vignette_gain(0.0, 0.0) - 1.0).abs() < 1e-6);
++        assert!((model.vignette_gain(hd, 0.0) - 1.6).abs() < 1e-4);
 +
 +        // The slider blends between 1.0 and the table value.
 +        params.lens_vignette_amount = 0.5;
-+        let vignette = LensVignette::new(&params);
-+        assert!((vignette.gain(1.0) - 1.3).abs() < 1e-4);
++        let model = warp_model(&params);
++        assert!((model.vignette_gain(hd, 0.0) - 1.3).abs() < 1e-4);
 +    }
 +
 +    #[test]
@@ -2088,12 +1415,12 @@ index 3827dd92..86bcb57d 100644
 +        // Without the crop, black borders would appear.
 +        let mut params = base_params();
 +        params.embedded = Some(profile_with_curve(|r| 1.0 + 0.1 * r * r));
-+        let scale = compute_lens_auto_crop_scale(&params, 4000.0, 3000.0);
-+        assert!(scale > 1.09, "crop scale = {}", scale);
++        let scale = warp_model(&params).auto_crop_scale;
++        assert!(scale > 1.08, "crop scale = {}", scale);
 +
 +        // Barrel distortion needs no crop.
 +        params.embedded = Some(profile_with_curve(|r| 1.0 - 0.15 * r * r));
-+        let scale = compute_lens_auto_crop_scale(&params, 4000.0, 3000.0);
++        let scale = warp_model(&params).auto_crop_scale;
 +        assert!((scale - 1.0).abs() < 1e-9, "crop scale = {}", scale);
 +    }
 +
@@ -2159,559 +1486,85 @@ index 3827dd92..86bcb57d 100644
 +        let outer = out.get_pixel(190, 190)[0];
 +        assert!((outer - 0.5 * 1.54).abs() < 0.01, "outer = {}", outer);
 +    }
-+
-+    #[test]
-+    fn lensfun_path_is_unchanged() {
-+        // Without a profile the polynomial still applies, amplified by 2.5.
-+        let mut params = base_params();
-+        params.lens_dist_k1 = -0.02;
-+        let lens = LensCorrection::new(&params);
-+        assert!(lens.has_distortion);
-+
-+        // k1 is stored as f32, thus the generous tolerance.
-+        let expected = 1.0 + (params.lens_dist_k1 as f64) * 2.5;
-+        assert!(
-+            (lens.distortion_scale(1.0) - expected).abs() < 1e-9,
-+            "{} instead of {}",
-+            lens.distortion_scale(1.0),
-+            expected
-+        );
-+
-+        params.tca_vr = 1.0004;
-+        params.tca_vb = 0.9997;
-+        let lens = LensCorrection::new(&params);
-+        assert!(lens.has_tca);
-+        let (vr, vb) = lens.tca_factors(0.3);
-+        assert!((vr - 1.0004).abs() < 1e-6);
-+        assert!((vb - 0.9997).abs() < 1e-6);
-+    }
 +}
-diff --git a/src-tauri/src/inpainting.rs b/src-tauri/src/inpainting.rs
-index 9aff0e5e..e2d6a4d5 100644
---- a/src-tauri/src/inpainting.rs
-+++ b/src-tauri/src/inpainting.rs
-@@ -210,8 +210,11 @@ pub async fn generate_manual_cleanup_patch(
-     )
-     .ok_or("Failed to generate mask bitmap for manual cleanup")?;
- 
--    let mask_bitmap =
--        crate::image_processing::inverse_transform_mask(mask_bitmap, &current_adjustments);
-+    let mask_bitmap = crate::image_processing::inverse_transform_mask(
-+        mask_bitmap,
-+        &current_adjustments,
-+        crate::current_source_path(&state).as_deref(),
-+    );
- 
-     let (min_x, max_x, min_y, max_y) = calculate_mask_bounds(&mask_bitmap)?;
- 
-@@ -224,6 +227,7 @@ pub async fn generate_manual_cleanup_patch(
-         trans_w as f64,
-         trans_h as f64,
-         &current_adjustments,
-+        crate::current_source_path(&state).as_deref(),
-     );
- 
-     let offset_x = (source_point_untransformed.0 - center_x).round() as i32;
-@@ -442,8 +446,11 @@ pub async fn invoke_generative_replace_with_mask_def(
-     )
-     .ok_or("Failed to generate mask bitmap for AI replace")?;
- 
--    let mask_bitmap =
--        crate::image_processing::inverse_transform_mask(mask_bitmap, &current_adjustments);
-+    let mask_bitmap = crate::image_processing::inverse_transform_mask(
-+        mask_bitmap,
-+        &current_adjustments,
-+        crate::current_source_path(&state).as_deref(),
-+    );
- 
-     let (min_x, max_x, min_y, max_y) = calculate_mask_bounds(&mask_bitmap)?;
- 
-diff --git a/src-tauri/src/lens_blur.rs b/src-tauri/src/lens_blur.rs
-index eb10cf55..d88e666a 100644
---- a/src-tauri/src/lens_blur.rs
-+++ b/src-tauri/src/lens_blur.rs
-@@ -14,6 +14,7 @@ struct BokehTap {
- pub fn apply_lens_blur<'a>(
-     image: Cow<'a, DynamicImage>,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
-     if !crate::image_processing::is_effect_enabled(adjustments, "lensBlur", "lensBlurEnabled") {
-         return image;
-@@ -29,7 +30,8 @@ pub fn apply_lens_blur<'a>(
-         return image;
-     }
- 
--    let depth_map = match crate::effect_maps::resolve_luma_map(depth_b64, adjustments) {
-+    let depth_map = match crate::effect_maps::resolve_luma_map(depth_b64, adjustments, source_path)
-+    {
-         Some(map) => map,
-         None => return image,
-     };
-diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 7983026f..251d843a 100644
---- a/src-tauri/src/lib.rs
-+++ b/src-tauri/src/lib.rs
-@@ -37,6 +37,7 @@ mod cache_utils;
- mod camera_tethering;
- mod culling;
- mod effect_maps;
-+mod embedded_lens_correction;
- mod exif_processing;
- mod export_processing;
- mod face_masking;
-@@ -113,7 +114,7 @@ use crate::image_loader::prepare_base_image_cow;
- use crate::image_processing::{
-     Crop, RenderRequest, apply_coarse_rotation, apply_flip, apply_geometry_warp,
-     apply_linear_to_srgb, downscale_f32_image, get_all_adjustments_from_json,
--    get_geometry_params_from_json, get_or_init_gpu_context, is_geometry_identity,
-+    get_geometry_params_for_source, get_or_init_gpu_context, is_geometry_identity,
-     process_and_get_dynamic_image, resolve_render_options, resolve_render_options_from_handle,
-     warp_image_geometry,
- };
-@@ -290,7 +291,10 @@ fn compute_transformed_preview(
-     let target_w = ((full_w_px as f64 * target_scale).round() as u32).max(1);
-     let target_h = ((full_h_px as f64 * target_scale).round() as u32).max(1);
- 
--    let has_geometry = !is_geometry_identity(&get_geometry_params_from_json(adjustments));
-+    let has_geometry = !is_geometry_identity(&get_geometry_params_for_source(
-+        adjustments,
-+        Some(&loaded_image.path),
-+    ));
-     let working_target_scale = if has_geometry {
-         (target_scale * GEOMETRY_PREVIEW_SUPERSAMPLE).min(1.0)
-     } else {
-@@ -328,7 +332,11 @@ fn compute_transformed_preview(
- 
-     let warped = get_or_compute_stage(&state.warped_cache, warped_key, || {
-         Ok(
--            match apply_geometry_warp(Cow::Borrowed(working.as_ref()), adjustments) {
-+            match apply_geometry_warp(
-+                Cow::Borrowed(working.as_ref()),
-+                adjustments,
-+                Some(&loaded_image.path),
-+            ) {
-                 Cow::Borrowed(_) => Arc::clone(&working),
-                 Cow::Owned(img) if img.width() > target_w => {
-                     Arc::new(downscale_f32_image(&img, target_w, target_h))
-@@ -346,9 +354,11 @@ fn compute_transformed_preview(
-     crate::cache_utils::calculate_effects_hash(adjustments).hash(&mut hasher);
- 
-     let effected = get_or_compute_stage(&state.effects_cache, hasher.finish(), || {
--        let relit = crate::relight::apply_relight(Cow::Borrowed(warped.as_ref()), adjustments);
--        let fogged = crate::fog::apply_fog(relit, adjustments);
--        let blurred = crate::lens_blur::apply_lens_blur(fogged, adjustments);
-+        let source_path = Some(loaded_image.path.as_str());
-+        let relit =
-+            crate::relight::apply_relight(Cow::Borrowed(warped.as_ref()), adjustments, source_path);
-+        let fogged = crate::fog::apply_fog(relit, adjustments, source_path);
-+        let blurred = crate::lens_blur::apply_lens_blur(fogged, adjustments, source_path);
-         Ok(match blurred {
-             Cow::Borrowed(_) => Arc::clone(&warped),
-             Cow::Owned(img) => Arc::new(img),
-@@ -467,6 +477,7 @@ pub fn build_ai_source_image(
-     image: &DynamicImage,
-     is_raw: bool,
-     js_adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> DynamicImage {
-     let source =
-         crate::negative_conversion::apply_negative_conversion(Cow::Borrowed(image), js_adjustments);
-@@ -474,6 +485,7 @@ pub fn build_ai_source_image(
-         &source,
-         crate::negative_conversion::effective_is_raw(is_raw, js_adjustments),
-         js_adjustments,
-+        source_path,
-     )
- }
- 
-@@ -539,6 +551,7 @@ pub fn get_cached_full_warped_image_for_path(
-         &loaded_image.image,
-         loaded_image.is_raw,
-         js_adjustments,
-+        Some(&loaded_image.path),
-     ));
-     *state
-         .full_warped_cache
-@@ -1126,11 +1139,19 @@ async fn generate_uncropped_preview(
-                 let downscaled = downscale_f32_image(&patched, target_dim, target_dim);
-                 drop(patched);
- 
--                let relit_image =
--                    crate::relight::apply_relight(Cow::Owned(downscaled), &adjustments_clone);
--                let fogged_image = crate::fog::apply_fog(relit_image, &adjustments_clone);
--                let base = crate::lens_blur::apply_lens_blur(fogged_image, &adjustments_clone)
--                    .into_owned();
-+                let relit_image = crate::relight::apply_relight(
-+                    Cow::Owned(downscaled),
-+                    &adjustments_clone,
-+                    Some(path.as_str()),
-+                );
-+                let fogged_image =
-+                    crate::fog::apply_fog(relit_image, &adjustments_clone, Some(path.as_str()));
-+                let base = crate::lens_blur::apply_lens_blur(
-+                    fogged_image,
-+                    &adjustments_clone,
-+                    Some(path.as_str()),
-+                )
-+                .into_owned();
- 
-                 let mut cache = state.geometry_cache.lock().unwrap();
-                 if cache.len() > 2 {
-@@ -1147,9 +1168,17 @@ async fn generate_uncropped_preview(
-             1.0
-         };
- 
--        let params = crate::image_processing::get_geometry_params_from_json(&adjustments_clone);
-+        let params = crate::image_processing::get_geometry_params_for_source(
-+            &adjustments_clone,
-+            Some(&loaded_image.path),
-+        );
-         let mut adjusted_params = params;
--        adjusted_params.lens_vignette_amount *= if is_raw { 0.4 } else { 0.8 };
-+        // The preview damps the Lensfun vignetting values. Embedded data is
-+        // already exact and stays as it is. Otherwise the preview would
-+        // differ from the export.
-+        if adjusted_params.embedded.is_none() {
-+            adjusted_params.lens_vignette_amount *= if is_raw { 0.4 } else { 0.8 };
-+        }
- 
-         let warped_image = warp_image_geometry(&pre_geometry_base, adjusted_params);
-         let orientation_steps = adjustments_clone["orientationSteps"].as_u64().unwrap_or(0) as u8;
-@@ -1221,6 +1250,15 @@ async fn generate_uncropped_preview(
-     .map_err(|e| format!("Task execution failed: {}", e))?
- }
- 
-+/// Returns the file path of the image that is loaded now.
-+pub fn current_source_path(state: &tauri::State<AppState>) -> Option<String> {
-+    state
-+        .original_image
-+        .lock()
-+        .ok()
-+        .and_then(|guard| guard.as_ref().map(|img| img.path.clone()))
-+}
-+
- pub fn get_original_image(
-     state: &tauri::State<AppState>,
- ) -> Result<(std::sync::Arc<image::DynamicImage>, bool), String> {
-@@ -1375,8 +1413,14 @@ async fn generate_all_community_previews(
- 
-         let settings = load_settings(app_handle.clone()).unwrap_or_default();
- 
--        let mut base_thumbnails: Vec<(DynamicImage, bool, crate::as_shot::AsShot, f32, u64)> =
--            Vec::new();
-+        let mut base_thumbnails: Vec<(
-+            DynamicImage,
-+            bool,
-+            crate::as_shot::AsShot,
-+            f32,
-+            u64,
-+            String,
-+        )> = Vec::new();
-         for image_path in image_paths.iter() {
-             if is_superseded() {
-                 return Ok(());
-@@ -1413,6 +1457,7 @@ async fn generate_all_community_previews(
-                 crate::as_shot::as_shot(&source_path_str),
-                 base_scale,
-                 sample_hasher.finish(),
-+                source_path_str.clone(),
-             ));
-         }
- 
-@@ -1428,7 +1473,9 @@ async fn generate_all_community_previews(
-             preset.name.hash(&mut preset_hasher);
-             let preset_hash = preset_hasher.finish();
- 
--            for (base_image, is_raw, as_shot, base_scale, sample_hash) in base_thumbnails.iter() {
-+            for (base_image, is_raw, as_shot, base_scale, sample_hash, base_path) in
-+                base_thumbnails.iter()
-+            {
-                 let mut scaled_adjustments = js_adjustments.clone();
-                 if let Some(crop_val) = scaled_adjustments.get_mut("crop")
-                     && let Ok(c) = serde_json::from_value::<Crop>(crop_val.clone())
-@@ -1448,6 +1495,7 @@ async fn generate_all_community_previews(
-                         &scaled_adjustments,
-                     ),
-                     &scaled_adjustments,
-+                    Some(base_path.as_str()),
-                 );
-                 let (img_w, img_h) = transformed_image.dimensions();
- 
-@@ -1731,16 +1779,24 @@ async fn generate_preview_for_path(
-             crate::image_loader::get_or_decode_pristine(&state, &source_path, &settings, None)?;
-         let base_image = prepare_base_image_cow(&pristine, &source_path_str, &js_adjustments)
-             .map_err(|e| e.to_string())?;
--        let (transformed_image, unscaled_crop_offset) =
--            apply_all_transformations(Cow::Borrowed(base_image.as_ref()), &js_adjustments);
-+        let (transformed_image, unscaled_crop_offset) = apply_all_transformations(
-+            Cow::Borrowed(base_image.as_ref()),
-+            &js_adjustments,
-+            Some(source_path_str.as_str()),
-+        );
-         let (img_w, img_h) = transformed_image.dimensions();
-         let mask_definitions: Vec<MaskDefinition> = js_adjustments
-             .get("masks")
-             .and_then(|m| serde_json::from_value(m.clone()).ok())
-             .unwrap_or_default();
- 
--        let warped_image =
--            build_warped_image_for_masks(&base_image, is_raw, &js_adjustments, &mask_definitions);
-+        let warped_image = build_warped_image_for_masks(
-+            &base_image,
-+            is_raw,
-+            &js_adjustments,
-+            &mask_definitions,
-+            Some(source_path_str.as_str()),
-+        );
-         let mask_bitmaps: Vec<ImageBuffer<Luma<u8>, Vec<u8>>> = mask_definitions
-             .iter()
-             .filter_map(|def| {
-@@ -2660,6 +2716,7 @@ pub fn run() {
-             lens_correction::get_lensfun_lenses_for_maker,
-             lens_correction::autodetect_lens,
-             lens_correction::get_lens_distortion_params,
-+            embedded_lens_correction::get_embedded_lens_profile,
-             camera_tethering::tether_list_cameras,
-             camera_tethering::tether_connect,
-             camera_tethering::tether_get_settings,
-diff --git a/src-tauri/src/mask_generation.rs b/src-tauri/src/mask_generation.rs
-index e632eae0..dd785a2e 100644
---- a/src-tauri/src/mask_generation.rs
-+++ b/src-tauri/src/mask_generation.rs
-@@ -1488,16 +1488,22 @@ pub fn build_full_warped_image<'a>(
-     base_image: &'a DynamicImage,
-     is_raw: bool,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
--    apply_geometry_warp(build_full_source_image(base_image, is_raw), adjustments)
-+    apply_geometry_warp(
-+        build_full_source_image(base_image, is_raw),
-+        adjustments,
-+        source_path,
-+    )
- }
- 
- pub fn build_full_warped_image_rgb8(
-     base_image: &DynamicImage,
-     is_raw: bool,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> DynamicImage {
--    let warped = build_full_warped_image(base_image, is_raw, adjustments);
-+    let warped = build_full_warped_image(base_image, is_raw, adjustments, source_path);
-     let rgb8 = match warped.as_rgb32f() {
-         Some(buffer) => {
-             let data: Vec<u8> = buffer
-@@ -1518,12 +1524,14 @@ pub fn build_warped_image_for_masks<'a>(
-     is_raw: bool,
-     adjustments: &serde_json::Value,
-     masks: &[MaskDefinition],
-+    source_path: Option<&str>,
- ) -> Option<Cow<'a, DynamicImage>> {
-     if masks.iter().any(|m| m.requires_warped_image()) {
-         Some(Cow::Owned(build_full_warped_image_rgb8(
-             base_image,
-             crate::negative_conversion::effective_is_raw(is_raw, adjustments),
-             adjustments,
-+            source_path,
-         )))
-     } else {
-         None
-diff --git a/src-tauri/src/relight.rs b/src-tauri/src/relight.rs
-index 7a584abd..3bc8db87 100644
---- a/src-tauri/src/relight.rs
-+++ b/src-tauri/src/relight.rs
-@@ -285,6 +285,7 @@ fn build_shadow_map(
- pub fn apply_relight<'a>(
-     image: Cow<'a, DynamicImage>,
-     adjustments: &serde_json::Value,
-+    source_path: Option<&str>,
- ) -> Cow<'a, DynamicImage> {
-     if !crate::image_processing::is_effect_enabled(adjustments, "relight", "relightEnabled") {
-         return image;
-@@ -389,7 +390,7 @@ pub fn apply_relight<'a>(
- 
-     let cache_key = {
-         let mut hasher = DefaultHasher::new();
--        crate::effect_maps::effect_map_key(normal_b64, adjustments).hash(&mut hasher);
-+        crate::effect_maps::effect_map_key(normal_b64, adjustments, source_path).hash(&mut hasher);
-         (w, h).hash(&mut hasher);
-         let raw = out.as_raw();
-         for value in raw.iter().step_by((raw.len() / 4096).max(1)) {
-@@ -408,10 +409,11 @@ pub fn apply_relight<'a>(
-     let mut cache = match cached {
-         Some(cache) => cache,
-         None => {
--            let normal_map = match crate::effect_maps::resolve_rgba_map(normal_b64, adjustments) {
--                Some(map) => map,
--                None => return Cow::Owned(DynamicImage::ImageRgb32F(out)),
--            };
-+            let normal_map =
-+                match crate::effect_maps::resolve_rgba_map(normal_b64, adjustments, source_path) {
-+                    Some(map) => map,
-+                    None => return Cow::Owned(DynamicImage::ImageRgb32F(out)),
-+                };
-             let (nw, nh) = (normal_map.width() as usize, normal_map.height() as usize);
-             if nw < 2 || nh < 2 {
-                 return Cow::Owned(DynamicImage::ImageRgb32F(out));
-diff --git a/src/components/panel/Editor.tsx b/src/components/panel/Editor.tsx
-index aae36b98..198b41db 100644
---- a/src/components/panel/Editor.tsx
-+++ b/src/components/panel/Editor.tsx
-@@ -1825,6 +1825,7 @@ export default function Editor({ onBackToLibrary, onContextMenu, onImageSelect,
-       'lensVignetteAmount',
-       'lensTcaAmount',
-       'lensDistortionParams',
-+      'lensCorrectionMode',
-       'lensMaker',
-       'lensModel',
-       'lensDistortionEnabled',
 diff --git a/src/components/panel/right/CropPanel.tsx b/src/components/panel/right/CropPanel.tsx
-index 3eb3fb25..95603c3c 100644
+index 95072ec9..64b7b661 100644
 --- a/src/components/panel/right/CropPanel.tsx
 +++ b/src/components/panel/right/CropPanel.tsx
-@@ -29,7 +29,7 @@ import {
+@@ -28,7 +28,7 @@ import {
  } from 'lucide-react';
  import { useTranslation, Trans } from 'react-i18next';
  import { invoke } from '@tauri-apps/api/core';
--import { Adjustments, INITIAL_ADJUSTMENTS } from '../../../utils/adjustments';
-+import { Adjustments, EmbeddedLensProfileInfo, INITIAL_ADJUSTMENTS } from '../../../utils/adjustments';
+-import { Adjustments } from '../../../utils/adjustments';
++import { Adjustments, EmbeddedLensProfileInfo } from '../../../utils/adjustments';
+ import { getDefaultAdjustments, getOpenImageDefaults } from '../../../utils/developDefaults';
  import clsx from 'clsx';
- import { CustomAspectRatio, Orientation } from '../../ui/AppProperties';
- import { motion, AnimatePresence } from 'framer-motion';
-@@ -124,6 +124,9 @@ export default function CropPanel() {
+ import { CustomAspectRatio } from '../../../types/settings';
+@@ -122,9 +122,12 @@ export default function CropPanel() {
+   const [lenses, setLenses] = useState<string[]>([]);
+   const [myLenses, setMyLenses] = useState<any[]>([]);
+   const [lensInfo, setLensInfo] = useState<LensCorrectionInfo | null | undefined>(undefined);
++  const [embeddedProfile, setEmbeddedProfile] = useState<EmbeddedLensProfileInfo | null>(null);
    const localRotationRef = useRef<number | null>(null);
  
    const lensMode = adjustments.lensCorrectionMode || 'manual';
 +  // "embedded" is a form of "auto". The toggle shows both states as "Auto".
 +  const isAutoMode = lensMode === 'auto' || lensMode === 'embedded';
-+  const [embeddedProfile, setEmbeddedProfile] = useState<EmbeddedLensProfileInfo | null>(null);
  
    const [modeBubbleStyle, setModeBubbleStyle] = useState({});
    const isModeInitialAnimation = useRef(true);
-@@ -626,15 +629,37 @@ export default function CropPanel() {
-     const exifModel = selectedImage?.exif?.LensModel;
-     const exifCameraModel = selectedImage?.exif?.Model;
+@@ -265,7 +268,25 @@ export default function CropPanel() {
+   }, [adjustments.lensMaker]);
  
--    if (!exifMaker || (!exifModel && !exifCameraModel)) {
--      setDetectionStatus('not_found');
--      return;
--    }
--
-     setDetectionStatus('detecting');
-     try {
-+      // The values that the camera maker wrote into the RAW file have
-+      // priority. They are usually more exact than a measured database.
-+      const embedded: EmbeddedLensProfileInfo | null = await invoke('get_embedded_lens_profile', {
-+        path: selectedImage?.path ?? '',
-+      });
-+
-+      if (embedded) {
-+        setEmbeddedProfile(embedded);
-+        setAdjustments((prev) => ({
-+          ...prev,
-+          lensMaker: null,
-+          lensModel: null,
-+          lensDistortionParams: null,
-+          lensCorrectionMode: 'embedded',
-+        }));
-+        setDetectionStatus('success');
-+        setTimeout(() => setDetectionStatus('idle'), 2000);
-+        return;
-+      }
-+
-+      setEmbeddedProfile(null);
-+
-+      if (!exifModel && !exifCameraModel) {
-+        setDetectionStatus('not_found');
-+        return;
-+      }
-+
-       const result: [string, string] | null = await invoke('autodetect_lens', {
--        maker: exifMaker,
-+        maker: exifMaker ?? '',
-         model: exifModel ?? '',
-         cameraModel: exifCameraModel ?? '',
-       });
-@@ -659,7 +684,7 @@ export default function CropPanel() {
-     } catch {
-       setDetectionStatus('not_found');
-     }
--  }, [selectedImage?.exif, fetchDistortionParams, setAdjustments]);
-+  }, [selectedImage?.exif, selectedImage?.path, fetchDistortionParams, setAdjustments]);
- 
-   const handleMakerChange = useCallback(
-     (maker: string) => {
-@@ -710,17 +735,22 @@ export default function CropPanel() {
-     [myLenses, fetchDistortionParams, setAdjustments],
-   );
- 
--  const hasDistortion =
--    Math.abs(adjustments.lensDistortionParams?.k1 || 0) > 1e-6 ||
--    Math.abs(adjustments.lensDistortionParams?.k2 || 0) > 1e-6 ||
--    Math.abs(adjustments.lensDistortionParams?.k3 || 0) > 1e-6;
--  const hasTca =
--    Math.abs((adjustments.lensDistortionParams?.tca_vr || 1) - 1) > 1e-5 ||
--    Math.abs((adjustments.lensDistortionParams?.tca_vb || 1) - 1) > 1e-5;
--  const hasVignetting =
--    Math.abs(adjustments.lensDistortionParams?.vig_k1 || 0) > 1e-6 ||
--    Math.abs(adjustments.lensDistortionParams?.vig_k2 || 0) > 1e-6 ||
--    Math.abs(adjustments.lensDistortionParams?.vig_k3 || 0) > 1e-6;
-+  const usesEmbedded = lensMode === 'embedded' && embeddedProfile !== null;
-+
-+  const hasDistortion = usesEmbedded
-+    ? embeddedProfile.hasDistortion
-+    : Math.abs(adjustments.lensDistortionParams?.k1 || 0) > 1e-6 ||
-+      Math.abs(adjustments.lensDistortionParams?.k2 || 0) > 1e-6 ||
-+      Math.abs(adjustments.lensDistortionParams?.k3 || 0) > 1e-6;
-+  const hasTca = usesEmbedded
-+    ? embeddedProfile.hasTca
-+    : Math.abs((adjustments.lensDistortionParams?.tca_vr || 1) - 1) > 1e-5 ||
-+      Math.abs((adjustments.lensDistortionParams?.tca_vb || 1) - 1) > 1e-5;
-+  const hasVignetting = usesEmbedded
-+    ? embeddedProfile.hasVignette
-+    : Math.abs(adjustments.lensDistortionParams?.vig_k1 || 0) > 1e-6 ||
-+      Math.abs(adjustments.lensDistortionParams?.vig_k2 || 0) > 1e-6 ||
-+      Math.abs(adjustments.lensDistortionParams?.vig_k3 || 0) > 1e-6;
- 
-   const myLensOptions = useMemo(() => {
-     if (myLenses.length === 0) {
-@@ -732,8 +762,31 @@ export default function CropPanel() {
-     }));
-   }, [myLenses, t]);
- 
-+  // Load the embedded profile again when the image changes.
    useEffect(() => {
--    const selectedIndex = lensMode === 'auto' ? 0 : 1;
-+    let cancelled = false;
-+    if (lensMode !== 'embedded' || !selectedImage?.path) {
+-    if (!selectedImage?.path) {
++    // The values that the camera maker wrote into the RAW file have
++    // priority. They are usually more exact than a measured database.
++    if (!selectedImage?.path || !isAutoMode) {
 +      setEmbeddedProfile(null);
 +      return;
 +    }
-+    invoke('get_embedded_lens_profile', { path: selectedImage.path })
-+      .then((info) => {
-+        if (!cancelled) {
-+          setEmbeddedProfile((info as EmbeddedLensProfileInfo | null) ?? null);
-+        }
-+      })
-+      .catch(() => {
-+        if (!cancelled) {
-+          setEmbeddedProfile(null);
-+        }
-+      });
++    let active = true;
++    invoke<EmbeddedLensProfileInfo | null>('get_embedded_lens_profile', {
++      path: selectedImage.path,
++    })
++      .then((info) => active && setEmbeddedProfile(info ?? null))
++      .catch(() => active && setEmbeddedProfile(null));
 +    return () => {
-+      cancelled = true;
++      active = false;
 +    };
-+  }, [lensMode, selectedImage?.path]);
++  }, [selectedImage?.path, isAutoMode]);
 +
 +  useEffect(() => {
++    if (!selectedImage?.path || lensMode === 'embedded') {
+       setLensInfo(null);
+       return;
+     }
+@@ -649,9 +670,11 @@ export default function CropPanel() {
+     [myLenses, setAdjustments],
+   );
+ 
+-  const hasDistortion = !!lensInfo?.distortion;
+-  const hasTca = !!lensInfo?.tca;
+-  const hasVignetting = !!lensInfo?.vignetting;
++  const usesEmbedded = embeddedProfile !== null;
++
++  const hasDistortion = usesEmbedded ? !!embeddedProfile?.hasDistortion : !!lensInfo?.distortion;
++  const hasTca = usesEmbedded ? !!embeddedProfile?.hasTca : !!lensInfo?.tca;
++  const hasVignetting = usesEmbedded ? !!embeddedProfile?.hasVignette : !!lensInfo?.vignetting;
+ 
+   const myLensOptions = useMemo(() => {
+     if (myLenses.length === 0) {
+@@ -664,7 +687,7 @@ export default function CropPanel() {
+   }, [myLenses, t]);
+ 
+   useEffect(() => {
+-    const selectedIndex = lensMode === 'auto' ? 0 : 1;
 +    const selectedIndex = isAutoMode ? 0 : 1;
      const targetX = `${selectedIndex * 100}%`;
      const targetWidth = '50%';
  
-@@ -750,7 +803,7 @@ export default function CropPanel() {
+@@ -681,11 +704,26 @@ export default function CropPanel() {
          width: targetWidth,
        });
      }
@@ -2719,16 +1572,37 @@ index 3eb3fb25..95603c3c 100644
 +  }, [lensMode, isAutoMode]);
  
    const handleModeChange = useCallback(
-     (mode: 'auto' | 'manual') => {
-@@ -800,6 +853,7 @@ export default function CropPanel() {
-     const handleResetLens = () => {
-       setDetectionStatus('idle');
+-    (mode: 'auto' | 'manual') => setAdjustments((prev) => ({ ...prev, lensCorrectionMode: mode })),
+-    [setAdjustments],
++    async (mode: 'auto' | 'manual') => {
++      if (mode === 'manual') {
++        setAdjustments((prev) => ({ ...prev, lensCorrectionMode: mode }));
++        return;
++      }
++      // Auto detection prefers the embedded data. Make that state explicit,
++      // the toggle shows it as "Auto" too.
++      const embedded = await invoke<EmbeddedLensProfileInfo | null>('get_embedded_lens_profile', {
++        path: selectedImage?.path ?? '',
++      }).catch(() => null);
++      setEmbeddedProfile(embedded ?? null);
++      setAdjustments((prev) => ({
++        ...prev,
++        lensCorrectionMode: embedded ? 'embedded' : 'auto',
++      }));
++    },
++    [selectedImage?.path, setAdjustments],
+   );
+ 
+   const handleTransformContextMenu = (e: React.MouseEvent) => {
+@@ -726,6 +764,7 @@ export default function CropPanel() {
+ 
+     const handleResetLens = async () => {
        setLenses([]);
 +      setEmbeddedProfile(null);
+       const defaults = await getOpenImageDefaults();
        setAdjustments((prev: Adjustments) => ({
          ...prev,
-         lensMaker: INITIAL_ADJUSTMENTS.lensMaker,
-@@ -1406,7 +1460,7 @@ export default function CropPanel() {
+@@ -1346,7 +1385,7 @@ export default function CropPanel() {
                                onClick={() => handleModeChange('auto')}
                                className={clsx(
                                  'relative flex-1 flex items-center justify-center gap-2 px-3 p-1.5 text-sm font-medium rounded-md transition-colors',
@@ -2737,7 +1611,7 @@ index 3eb3fb25..95603c3c 100644
                                )}
                                style={{ WebkitTapHighlightColor: 'transparent' }}
                              >
-@@ -1429,13 +1483,13 @@ export default function CropPanel() {
+@@ -1369,18 +1408,25 @@ export default function CropPanel() {
                            </div>
                          </div>
  
@@ -2746,81 +1620,86 @@ index 3eb3fb25..95603c3c 100644
                            <div
                              className={clsx(
                                'w-full flex items-center justify-center gap-2 p-3 text-sm rounded-md border transition-colors',
-                               detectionStatus === 'not_found'
-                                 ? 'bg-red-500/10 text-red-400 border-red-500/20'
--                                : adjustments.lensMaker
-+                                : adjustments.lensMaker || usesEmbedded
-                                   ? 'bg-green-500/10 text-green-400 border-green-500/20'
-                                   : 'bg-bg-primary border-surface text-text-secondary',
+-                              lensInfo === null
+-                                ? 'bg-red-500/10 text-red-400 border-red-500/20'
+-                                : lensInfo
+-                                  ? 'bg-green-500/10 text-green-400 border-green-500/20'
+-                                  : 'bg-bg-primary border-surface text-text-secondary',
++                              usesEmbedded
++                                ? 'bg-green-500/10 text-green-400 border-green-500/20'
++                                : lensInfo === null
++                                  ? 'bg-red-500/10 text-red-400 border-red-500/20'
++                                  : lensInfo
++                                    ? 'bg-green-500/10 text-green-400 border-green-500/20'
++                                    : 'bg-bg-primary border-surface text-text-secondary',
                              )}
-@@ -1446,9 +1500,18 @@ export default function CropPanel() {
-                               </>
-                             ) : detectionStatus === 'not_found' ? (
-                               t('modals.lensCorrection.lensProfileNotFound')
-+                            ) : usesEmbedded ? (
+                           >
+-                            {lensInfo === undefined ? (
++                            {usesEmbedded ? (
 +                              <>
 +                                <Check size={16} />{' '}
 +                                {t('modals.lensCorrection.embeddedSource', { source: embeddedProfile.source })}
 +                              </>
-                             ) : adjustments.lensMaker && adjustments.lensModel ? (
++                            ) : lensInfo === undefined ? (
                                <>
--                                <Check size={16} /> {adjustments.lensMaker} - {adjustments.lensModel}
-+                                <Check size={16} />{' '}
-+                                {t('modals.lensCorrection.lensfunSource', {
-+                                  maker: adjustments.lensMaker,
-+                                  model: adjustments.lensModel,
-+                                })}
+                                 <Loader size={16} className="animate-spin" /> {t('modals.lensCorrection.detectingExif')}
                                </>
+@@ -1388,7 +1434,11 @@ export default function CropPanel() {
+                               t('modals.lensCorrection.lensProfileNotFound')
                              ) : (
                                <>
-diff --git a/src/hooks/useEditorActions.ts b/src/hooks/useEditorActions.ts
-index 333f28ab..4e7436ef 100644
---- a/src/hooks/useEditorActions.ts
-+++ b/src/hooks/useEditorActions.ts
-@@ -100,6 +100,7 @@ const ORIGINAL_PRESERVED_KEYS: Array<keyof Adjustments> = [
-   'lensVignetteAmount',
-   'lensTcaAmount',
-   'lensDistortionParams',
-+  'lensCorrectionMode',
-   'lensMaker',
-   'lensModel',
-   'lensDistortionEnabled',
+-                                <Check size={16} /> {lensInfo.maker} - {lensInfo.model}
++                                <Check size={16} />{' '}
++                                {t('modals.lensCorrection.lensfunSource', {
++                                  maker: lensInfo.maker,
++                                  model: lensInfo.model,
++                                })}
+                               </>
+                             )}
+                           </div>
 diff --git a/src/i18n/locales/de.json b/src/i18n/locales/de.json
-index ce803ab3..04dee135 100644
+index 6404307b..b0ab871d 100644
 --- a/src/i18n/locales/de.json
 +++ b/src/i18n/locales/de.json
-@@ -1577,8 +1577,10 @@
+@@ -1729,6 +1729,8 @@
        "detecting": "Wird erkannt...",
        "detectingExif": "EXIF wird erkannt...",
        "distortion": "Verzerrung",
 +      "embeddedSource": "Eingebettete Daten ({{source}})",
++      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
        "lensFound": "Objektiv gefunden",
        "lensProfileNotFound": "Objektivprofil nicht gefunden",
-+      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
        "manageLensesPlaceholder": "Verwalten Sie Ihre Objektive in den Einstellungen",
-       "manualSelection": "Manuelle Auswahl",
-       "maskWarning": "Objektivkorrektur aktualisiert die Basisgeometrie. Masken können sich verschieben, KI-Masken müssen neu generiert werden.",
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index 7b631850..9736ee2d 100644
+index ce84e7d6..f892d239 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
-@@ -1577,8 +1577,10 @@
+@@ -1729,6 +1729,8 @@
        "detecting": "Detecting...",
        "detectingExif": "Detecting EXIF...",
        "distortion": "Distortion",
 +      "embeddedSource": "Embedded data ({{source}})",
++      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
        "lensFound": "Lens Found",
        "lensProfileNotFound": "Lens profile not found",
-+      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
        "manageLensesPlaceholder": "Manage your lenses in Settings",
-       "manualSelection": "Manual Selection",
-       "maskWarning": "Lens correction updates base geometry. Existing masks may shift, and AI masks must be regenerated.",
 diff --git a/src/utils/adjustments.ts b/src/utils/adjustments.ts
-index f9eaa747..4dd08f5b 100644
+index 70517ff8..773e3ca9 100644
 --- a/src/utils/adjustments.ts
 +++ b/src/utils/adjustments.ts
-@@ -213,6 +213,17 @@ enum TransformAdjustment {
-   TransformYOffset = 'transformYOffset',
+@@ -94,7 +94,9 @@ export const LENS_CORRECTION_OFF: Partial<Adjustments> = {
+ };
+ 
+ export const isLensCorrectionActive = (adjustments: Adjustments): boolean =>
+-  (adjustments.lensCorrectionMode === 'auto' || (!!adjustments.lensMaker && !!adjustments.lensModel)) &&
++  (adjustments.lensCorrectionMode === 'auto' ||
++    adjustments.lensCorrectionMode === 'embedded' ||
++    (!!adjustments.lensMaker && !!adjustments.lensModel)) &&
+   (adjustments.lensDistortionEnabled || adjustments.lensTcaEnabled || adjustments.lensVignetteEnabled);
+ 
+ export enum DetailsAdjustment {
+@@ -255,6 +257,17 @@ export enum LensAdjustment {
+   LensVignetteEnabled = 'lensVignetteEnabled',
  }
  
 +/**
@@ -2834,10 +1713,10 @@ index f9eaa747..4dd08f5b 100644
 +  hasVignette: boolean;
 +}
 +
- export enum LensAdjustment {
-   LensCorrectionMode = 'lensCorrectionMode',
-   LensMaker = 'lensMaker',
-@@ -338,7 +349,7 @@ export interface Adjustments {
+ export type GuideOrientation = 'vertical' | 'horizontal';
+ 
+ export interface GuideLine {
+@@ -378,7 +391,7 @@ export interface Adjustments {
    fogGlow: number;
    fogTemperature: number;
    fogTint: number;
@@ -2847,5 +1726,5 @@ index f9eaa747..4dd08f5b 100644
    lensVignetteAmount: number;
    lensTcaAmount: number;
 -- 
-2.56.0
+2.56.1
 

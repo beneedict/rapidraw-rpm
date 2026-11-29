@@ -12,8 +12,8 @@
 %global _lto_cflags %{nil}
 
 Name:           rapidraw
-Version:        1.6.7
-Release:        2%{?dist}
+Version:        1.7.1
+Release:        1%{?dist}
 Summary:        GPU-accelerated RAW image editor with embedded lens correction
 License:        AGPL-3.0-only
 URL:            https://github.com/CyberTimon/RapidRAW
@@ -44,6 +44,8 @@ BuildRequires:  pkgconfig(glib-2.0)
 BuildRequires:  pkgconfig(ayatana-appindicator3-0.1)
 BuildRequires:  pkgconfig(librsvg-2.0)
 BuildRequires:  pkgconfig(openssl)
+# wayland-backend links libwayland-client directly (feature client_system).
+BuildRequires:  pkgconfig(wayland-client)
 
 Requires:       hicolor-icon-theme
 
@@ -106,6 +108,9 @@ test -f %{buildroot}%{_prefix}/lib/RapidRAW/resources/libonnxruntime.so
 %{_metainfodir}/io.github.CyberTimon.RapidRAW.metainfo.xml
 
 %changelog
+* Sun Nov 29 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.7.1-1
+- Update auf RapidRAW 1.7.1, Patches auf die neue Modulstruktur portiert
+
 * Sun Nov 01 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.6.7-2
 - Stapel-Aktion "Autom. Objektivkorrektur" bevorzugt die eingebetteten Daten
 - Ohne GCC-LTO bauen (Link-Fehler in libwebp-sys)
