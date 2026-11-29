@@ -1,7 +1,7 @@
 # RapidRAW als RPM (Fedora COPR)
 
 Dieses Repository baut [RapidRAW](https://github.com/CyberTimon/RapidRAW) als RPM aus dem Quellcode.
-Das Paket enthält zwei Änderungen an der Linsenkorrektur, die upstream noch fehlen.
+Das Paket enthält drei Änderungen an der Linsenkorrektur, die upstream noch fehlen.
 COPR baut das Paket und stellt es als `dnf`-Repository bereit:
 https://copr.fedorainfracloud.org/coprs/beneedict/rapidraw/
 
@@ -38,10 +38,10 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 
 1. Erzeuge das SRPM: `./make-srpm.sh`
 2. Baue das RPM mit Netzwerk:
-   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.6.7-2.fc44.src.rpm`
+   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.7.1-1.fc44.src.rpm`
    Statt `fedora-44-x86_64` geht auch `fedora-45-x86_64`; Pfade unten dann entsprechend.
 3. Das RPM liegt danach in `/var/lib/mock/fedora-44-x86_64/result/`.
-4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.6.7-2.fc44.x86_64.rpm`
+4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.7.1-1.fc44.x86_64.rpm`
 
 ## COPR einrichten (einmalig)
 
