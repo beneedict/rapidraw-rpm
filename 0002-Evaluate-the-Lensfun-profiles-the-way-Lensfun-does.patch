@@ -59,10 +59,10 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
  1 file changed, 319 insertions(+), 1 deletion(-)
 
 diff --git a/src-tauri/src/adjustments/lens_correction.rs b/src-tauri/src/adjustments/lens_correction.rs
-index 49d6e262..15691091 100644
+index 721597f0..3f22a303 100644
 --- a/src-tauri/src/adjustments/lens_correction.rs
 +++ b/src-tauri/src/adjustments/lens_correction.rs
-@@ -565,6 +565,66 @@ impl LensDatabase {
+@@ -576,6 +576,66 @@ impl LensDatabase {
              .collect()
      }
  
@@ -129,7 +129,7 @@ index 49d6e262..15691091 100644
      fn lens_by_name(&self, maker: &str, model: &str) -> Option<&Lens> {
          let maker_lenses = self.lenses_for_maker(maker);
          maker_lenses
-@@ -678,7 +738,7 @@ impl LensDatabase {
+@@ -689,7 +749,7 @@ impl LensDatabase {
              Some((maker, model)) => self.lens_by_name(maker, model),
              None => self.detect_lens(shot, camera_crop),
          }?;
@@ -138,9 +138,9 @@ index 49d6e262..15691091 100644
          let maker = lens.get_maker();
          let info = LensCorrectionInfo {
              model: lens.get_display_name(&self.lenses_for_maker(&maker)),
-@@ -884,3 +944,261 @@ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCo
+@@ -920,3 +980,261 @@ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCo
      }
-     resolve(&path, &selection).map(|r| r.info.clone())
+     resolve(path, &selection).map(|r| r.info.clone())
  }
 +
 +#[cfg(test)]

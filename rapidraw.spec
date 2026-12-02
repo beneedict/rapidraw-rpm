@@ -12,7 +12,7 @@
 %global _lto_cflags %{nil}
 
 Name:           rapidraw
-Version:        1.7.1
+Version:        1.7.2
 Release:        1%{?dist}
 Summary:        GPU-accelerated RAW image editor with embedded lens correction
 License:        AGPL-3.0-only
@@ -108,6 +108,10 @@ test -f %{buildroot}%{_prefix}/lib/RapidRAW/resources/libonnxruntime.so
 %{_metainfodir}/io.github.CyberTimon.RapidRAW.metainfo.xml
 
 %changelog
+* Wed Dec 02 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.7.2-1
+- Update auf RapidRAW 1.7.2, Patches auf die neue Modulstruktur portiert
+- Konflikte in lens_correction.rs und maps.rs aufgeloest (Issue #4)
+
 * Sun Nov 29 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.7.1-1
 - Update auf RapidRAW 1.7.1, Patches auf die neue Modulstruktur portiert
 

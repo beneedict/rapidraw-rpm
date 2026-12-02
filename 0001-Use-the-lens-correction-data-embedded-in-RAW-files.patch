@@ -39,7 +39,7 @@ independent Lensfun measurement of the same lens within 1.1 percent.
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 ---
  .../adjustments/embedded_lens_correction.rs   | 727 ++++++++++++++++++
- src-tauri/src/adjustments/lens_correction.rs  |  44 +-
+ src-tauri/src/adjustments/lens_correction.rs  |  47 +-
  src-tauri/src/adjustments/mod.rs              |   1 +
  src-tauri/src/effects/fog.rs                  |   2 +-
  src-tauri/src/effects/lens_blur.rs            |   2 +-
@@ -53,7 +53,7 @@ Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
  src/i18n/locales/de.json                      |   2 +
  src/i18n/locales/en.json                      |   2 +
  src/utils/adjustments.ts                      |  17 +-
- 15 files changed, 1242 insertions(+), 45 deletions(-)
+ 15 files changed, 1244 insertions(+), 46 deletions(-)
  create mode 100644 src-tauri/src/adjustments/embedded_lens_correction.rs
 
 diff --git a/src-tauri/src/adjustments/embedded_lens_correction.rs b/src-tauri/src/adjustments/embedded_lens_correction.rs
@@ -790,10 +790,10 @@ index 00000000..9489dc00
 +    }
 +}
 diff --git a/src-tauri/src/adjustments/lens_correction.rs b/src-tauri/src/adjustments/lens_correction.rs
-index 39375715..49d6e262 100644
+index 08e0a93d..721597f0 100644
 --- a/src-tauri/src/adjustments/lens_correction.rs
 +++ b/src-tauri/src/adjustments/lens_correction.rs
-@@ -705,21 +705,25 @@ fn source_key(path: &str) -> String {
+@@ -742,21 +742,25 @@ pub fn remember_shot(path: &str, shot: Shot) {
  }
  
  fn lens_selection(adjustments: &Value) -> Option<Option<(String, String)>> {
@@ -831,7 +831,7 @@ index 39375715..49d6e262 100644
  }
  
  fn resolve(path: &str, adjustments: &Value) -> Option<Arc<ResolvedLens>> {
-@@ -747,6 +751,16 @@ pub fn same_lens_selection(a: &Value, b: &Value) -> bool {
+@@ -785,6 +789,16 @@ pub fn same_lens_selection(a: &Value, b: &Value) -> bool {
  }
  
  pub fn lens_profile(path: &str, adjustments: &Value) -> Option<LensProfile> {
@@ -848,32 +848,35 @@ index 39375715..49d6e262 100644
      resolve(path, adjustments).map(|r| r.profile.clone())
  }
  
-@@ -862,5 +876,11 @@ pub fn get_lensfun_lenses_for_maker(maker: String) -> Result<Vec<String>, String
+@@ -896,6 +910,13 @@ pub fn get_lensfun_lenses_for_maker(maker: String) -> Result<Vec<String>, String
  
  #[tauri::command]
  pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCorrectionInfo> {
 +    // Auto detection prefers the data embedded in the RAW file.
+     let reference = crate::video::timelapse::frame_path(&parse_virtual_path(&path).0, None);
+-    resolve(reference.as_deref().unwrap_or(&path), &selection).map(|r| r.info.clone())
++    let path = reference.as_deref().unwrap_or(&path);
 +    if selection.get("lensCorrectionMode").and_then(Value::as_str) == Some("auto")
-+        && crate::adjustments::embedded_lens_correction::cached_profile(&path).is_some()
++        && crate::adjustments::embedded_lens_correction::cached_profile(path).is_some()
 +    {
 +        return None;
 +    }
-     resolve(&path, &selection).map(|r| r.info.clone())
++    resolve(path, &selection).map(|r| r.info.clone())
  }
 diff --git a/src-tauri/src/adjustments/mod.rs b/src-tauri/src/adjustments/mod.rs
-index 224d540b..ef3133c0 100644
+index 9a20702e..de9ab888 100644
 --- a/src-tauri/src/adjustments/mod.rs
 +++ b/src-tauri/src/adjustments/mod.rs
-@@ -1,6 +1,7 @@
- pub mod auto_adjust;
+@@ -2,6 +2,7 @@ pub mod auto_adjust;
  pub mod auto_straighten;
+ pub mod capture_sharpening;
  pub mod develop_defaults;
 +pub mod embedded_lens_correction;
  pub mod guided_perspective;
  pub mod lens_correction;
  pub mod lut_processing;
 diff --git a/src-tauri/src/effects/fog.rs b/src-tauri/src/effects/fog.rs
-index 0238be57..70d5503f 100644
+index d52fa35b..9e4367ae 100644
 --- a/src-tauri/src/effects/fog.rs
 +++ b/src-tauri/src/effects/fog.rs
 @@ -89,7 +89,7 @@ pub fn prepare(
@@ -886,10 +889,10 @@ index 0238be57..70d5503f 100644
          tint: [tint.x, tint.y, tint.z, tint_luma],
          amount,
 diff --git a/src-tauri/src/effects/lens_blur.rs b/src-tauri/src/effects/lens_blur.rs
-index d82a0744..bd06274e 100644
+index 594854f2..e3eb34f4 100644
 --- a/src-tauri/src/effects/lens_blur.rs
 +++ b/src-tauri/src/effects/lens_blur.rs
-@@ -83,7 +83,7 @@ pub fn prepare(
+@@ -86,7 +86,7 @@ pub fn prepare(
  
      let get = |key: &str, default: f64| adjustments[key].as_f64().unwrap_or(default) as f32 / 100.0;
      Some(LensBlur {
@@ -899,24 +902,24 @@ index d82a0744..bd06274e 100644
          max_radius,
          shape: adjustments["lensBlurShape"]
 diff --git a/src-tauri/src/effects/maps.rs b/src-tauri/src/effects/maps.rs
-index ffeb20c7..f7e8e8c4 100644
+index 8374bba9..83731841 100644
 --- a/src-tauri/src/effects/maps.rs
 +++ b/src-tauri/src/effects/maps.rs
-@@ -225,7 +225,11 @@ pub fn is_source_space_map(data_url: &str) -> bool {
-     data_url.starts_with(SOURCE_SPACE_MAP_PREFIX) || data_url.starts_with(MAP_REFERENCE_PREFIX)
+@@ -257,7 +257,11 @@ fn frame_stream(data_url: &str) -> Option<&str> {
+         .map(|(stream, _)| stream)
  }
  
--pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
+-pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> MapKey {
 +pub fn effect_map_key(
 +    data_url: &str,
 +    adjustments: &serde_json::Value,
 +    geometry: Option<&GeometryParams>,
-+) -> u64 {
-     let mut hasher = DefaultHasher::new();
-     data_url.hash(&mut hasher);
- 
-@@ -236,6 +240,23 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> u64 {
-                 val.to_string().hash(&mut hasher);
++) -> MapKey {
+     let key = |identity: &str| {
+         let mut hasher = DefaultHasher::new();
+         identity.hash(&mut hasher);
+@@ -269,6 +273,23 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> MapKey
+                 }
              }
          }
 +        // The embedded profile comes from the file, not from the
@@ -936,10 +939,10 @@ index ffeb20c7..f7e8e8c4 100644
 +            profile.has_tca.hash(&mut hasher);
 +            profile.has_vignette.hash(&mut hasher);
 +        }
-     }
- 
-     hasher.finish()
-@@ -248,7 +269,7 @@ pub fn resolve_luma_map(
+         hasher.finish()
+     };
+     let version = key(data_url);
+@@ -285,7 +306,7 @@ pub fn resolve_luma_map(
  ) -> Option<Arc<GrayImage>> {
      cached_map(
          &LUMA_MAP_CACHE,
@@ -948,7 +951,7 @@ index ffeb20c7..f7e8e8c4 100644
          || {
              let map = decode_data_url(data_url)?;
              Some(if is_source_space_map(data_url) {
-@@ -267,7 +288,7 @@ pub fn resolve_rgba_map(
+@@ -304,7 +325,7 @@ pub fn resolve_rgba_map(
  ) -> Option<Arc<RgbaImage>> {
      cached_map(
          &RGBA_MAP_CACHE,
@@ -958,7 +961,7 @@ index ffeb20c7..f7e8e8c4 100644
              let map = decode_data_url(data_url)?.into_rgba8();
              if !is_source_space_map(data_url) {
 diff --git a/src-tauri/src/effects/relight.rs b/src-tauri/src/effects/relight.rs
-index ca2cbc23..8424dc05 100644
+index 7467b800..86bf0b44 100644
 --- a/src-tauri/src/effects/relight.rs
 +++ b/src-tauri/src/effects/relight.rs
 @@ -142,7 +142,7 @@ pub fn prepare(
@@ -971,10 +974,10 @@ index ca2cbc23..8424dc05 100644
          softness: percent("relightSoftness", 25.0),
          shine: percent("relightShine", 0.0),
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 3197fcc9..6889ecaf 100644
+index 0ef74e0a..af974c18 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -769,6 +769,7 @@ pub fn run() {
+@@ -789,6 +789,7 @@ pub fn run() {
              adjustments::lens_correction::get_lensfun_makers,
              adjustments::lens_correction::get_lensfun_lenses_for_maker,
              adjustments::lens_correction::get_lens_correction_info,
@@ -983,10 +986,10 @@ index 3197fcc9..6889ecaf 100644
              integrations::tethering::tether_connect,
              integrations::tethering::tether_get_settings,
 diff --git a/src-tauri/src/metadata/sidecar.rs b/src-tauri/src/metadata/sidecar.rs
-index 8376aea0..780b2a9c 100644
+index 3698c3bf..3f9ce179 100644
 --- a/src-tauri/src/metadata/sidecar.rs
 +++ b/src-tauri/src/metadata/sidecar.rs
-@@ -157,6 +157,17 @@ pub fn is_image_edited(
+@@ -161,6 +161,17 @@ pub fn is_image_edited(
          return true;
      }
  
@@ -1005,17 +1008,17 @@ index 8376aea0..780b2a9c 100644
      let lens_differs = !same_lens_selection(adj, &develop_defaults_json)
          || LENS_CORRECTION_KEYS
 diff --git a/src-tauri/src/render/cache_utils.rs b/src-tauri/src/render/cache_utils.rs
-index 6e854e26..ea2b7c39 100644
+index ab25b70c..ae536bd9 100644
 --- a/src-tauri/src/render/cache_utils.rs
 +++ b/src-tauri/src/render/cache_utils.rs
-@@ -811,4 +811,5 @@ pub fn clear_session_caches(state: tauri::State<AppState>) {
+@@ -845,4 +845,5 @@ pub fn clear_session_caches(state: tauri::State<AppState>) {
      if let Ok(mut uncropped_source_cache) = state.uncropped_source_cache.lock() {
          uncropped_source_cache.clear();
      }
 +    crate::adjustments::embedded_lens_correction::clear_profile_cache();
  }
 diff --git a/src-tauri/src/render/geometry.rs b/src-tauri/src/render/geometry.rs
-index 4bc2ce7c..0f7dce2a 100644
+index bc1e46f1..6b3c63b6 100644
 --- a/src-tauri/src/render/geometry.rs
 +++ b/src-tauri/src/render/geometry.rs
 @@ -1,3 +1,4 @@
@@ -1488,10 +1491,10 @@ index 4bc2ce7c..0f7dce2a 100644
 +    }
 +}
 diff --git a/src/components/panel/right/CropPanel.tsx b/src/components/panel/right/CropPanel.tsx
-index 95072ec9..64b7b661 100644
+index 8841637e..24530ff1 100644
 --- a/src/components/panel/right/CropPanel.tsx
 +++ b/src/components/panel/right/CropPanel.tsx
-@@ -28,7 +28,7 @@ import {
+@@ -24,7 +24,7 @@ import {
  } from 'lucide-react';
  import { useTranslation, Trans } from 'react-i18next';
  import { invoke } from '@tauri-apps/api/core';
@@ -1499,8 +1502,8 @@ index 95072ec9..64b7b661 100644
 +import { Adjustments, EmbeddedLensProfileInfo } from '../../../utils/adjustments';
  import { getDefaultAdjustments, getOpenImageDefaults } from '../../../utils/developDefaults';
  import clsx from 'clsx';
- import { CustomAspectRatio } from '../../../types/settings';
-@@ -122,9 +122,12 @@ export default function CropPanel() {
+ import { motion, AnimatePresence } from 'framer-motion';
+@@ -85,9 +85,12 @@ export default function CropPanel() {
    const [lenses, setLenses] = useState<string[]>([]);
    const [myLenses, setMyLenses] = useState<any[]>([]);
    const [lensInfo, setLensInfo] = useState<LensCorrectionInfo | null | undefined>(undefined);
@@ -1513,7 +1516,7 @@ index 95072ec9..64b7b661 100644
  
    const [modeBubbleStyle, setModeBubbleStyle] = useState({});
    const isModeInitialAnimation = useRef(true);
-@@ -265,7 +268,25 @@ export default function CropPanel() {
+@@ -187,7 +190,25 @@ export default function CropPanel() {
    }, [adjustments.lensMaker]);
  
    useEffect(() => {
@@ -1540,7 +1543,7 @@ index 95072ec9..64b7b661 100644
        setLensInfo(null);
        return;
      }
-@@ -649,9 +670,11 @@ export default function CropPanel() {
+@@ -371,9 +392,11 @@ export default function CropPanel() {
      [myLenses, setAdjustments],
    );
  
@@ -1555,7 +1558,7 @@ index 95072ec9..64b7b661 100644
  
    const myLensOptions = useMemo(() => {
      if (myLenses.length === 0) {
-@@ -664,7 +687,7 @@ export default function CropPanel() {
+@@ -386,7 +409,7 @@ export default function CropPanel() {
    }, [myLenses, t]);
  
    useEffect(() => {
@@ -1564,7 +1567,7 @@ index 95072ec9..64b7b661 100644
      const targetX = `${selectedIndex * 100}%`;
      const targetWidth = '50%';
  
-@@ -681,11 +704,26 @@ export default function CropPanel() {
+@@ -403,11 +426,26 @@ export default function CropPanel() {
          width: targetWidth,
        });
      }
@@ -1594,7 +1597,7 @@ index 95072ec9..64b7b661 100644
    );
  
    const handleTransformContextMenu = (e: React.MouseEvent) => {
-@@ -726,6 +764,7 @@ export default function CropPanel() {
+@@ -448,6 +486,7 @@ export default function CropPanel() {
  
      const handleResetLens = async () => {
        setLenses([]);
@@ -1602,7 +1605,7 @@ index 95072ec9..64b7b661 100644
        const defaults = await getOpenImageDefaults();
        setAdjustments((prev: Adjustments) => ({
          ...prev,
-@@ -1346,7 +1385,7 @@ export default function CropPanel() {
+@@ -958,7 +997,7 @@ export default function CropPanel() {
                                onClick={() => handleModeChange('auto')}
                                className={clsx(
                                  'relative flex-1 flex items-center justify-center gap-2 px-3 p-1.5 text-sm font-medium rounded-md transition-colors',
@@ -1611,7 +1614,7 @@ index 95072ec9..64b7b661 100644
                                )}
                                style={{ WebkitTapHighlightColor: 'transparent' }}
                              >
-@@ -1369,18 +1408,25 @@ export default function CropPanel() {
+@@ -981,18 +1020,25 @@ export default function CropPanel() {
                            </div>
                          </div>
  
@@ -1644,7 +1647,7 @@ index 95072ec9..64b7b661 100644
                                <>
                                  <Loader size={16} className="animate-spin" /> {t('modals.lensCorrection.detectingExif')}
                                </>
-@@ -1388,7 +1434,11 @@ export default function CropPanel() {
+@@ -1000,7 +1046,11 @@ export default function CropPanel() {
                                t('modals.lensCorrection.lensProfileNotFound')
                              ) : (
                                <>
@@ -1658,10 +1661,10 @@ index 95072ec9..64b7b661 100644
                              )}
                            </div>
 diff --git a/src/i18n/locales/de.json b/src/i18n/locales/de.json
-index 6404307b..b0ab871d 100644
+index 6a3e9698..4a6f320a 100644
 --- a/src/i18n/locales/de.json
 +++ b/src/i18n/locales/de.json
-@@ -1729,6 +1729,8 @@
+@@ -1822,6 +1822,8 @@
        "detecting": "Wird erkannt...",
        "detectingExif": "EXIF wird erkannt...",
        "distortion": "Verzerrung",
@@ -1671,10 +1674,10 @@ index 6404307b..b0ab871d 100644
        "lensProfileNotFound": "Objektivprofil nicht gefunden",
        "manageLensesPlaceholder": "Verwalten Sie Ihre Objektive in den Einstellungen",
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index ce84e7d6..f892d239 100644
+index 77e1c753..66a8795a 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
-@@ -1729,6 +1729,8 @@
+@@ -1822,6 +1822,8 @@
        "detecting": "Detecting...",
        "detectingExif": "Detecting EXIF...",
        "distortion": "Distortion",
@@ -1684,10 +1687,10 @@ index ce84e7d6..f892d239 100644
        "lensProfileNotFound": "Lens profile not found",
        "manageLensesPlaceholder": "Manage your lenses in Settings",
 diff --git a/src/utils/adjustments.ts b/src/utils/adjustments.ts
-index 70517ff8..773e3ca9 100644
+index c5b8bb9e..a040c999 100644
 --- a/src/utils/adjustments.ts
 +++ b/src/utils/adjustments.ts
-@@ -94,7 +94,9 @@ export const LENS_CORRECTION_OFF: Partial<Adjustments> = {
+@@ -95,7 +95,9 @@ export const LENS_CORRECTION_OFF: Partial<Adjustments> = {
  };
  
  export const isLensCorrectionActive = (adjustments: Adjustments): boolean =>
@@ -1698,7 +1701,7 @@ index 70517ff8..773e3ca9 100644
    (adjustments.lensDistortionEnabled || adjustments.lensTcaEnabled || adjustments.lensVignetteEnabled);
  
  export enum DetailsAdjustment {
-@@ -255,6 +257,17 @@ export enum LensAdjustment {
+@@ -259,6 +261,17 @@ export enum LensAdjustment {
    LensVignetteEnabled = 'lensVignetteEnabled',
  }
  
@@ -1716,7 +1719,7 @@ index 70517ff8..773e3ca9 100644
  export type GuideOrientation = 'vertical' | 'horizontal';
  
  export interface GuideLine {
-@@ -378,7 +391,7 @@ export interface Adjustments {
+@@ -386,7 +399,7 @@ export interface Adjustments {
    fogGlow: number;
    fogTemperature: number;
    fogTint: number;

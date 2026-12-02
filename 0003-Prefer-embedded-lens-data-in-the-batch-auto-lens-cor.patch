@@ -19,10 +19,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 9 insertions(+)
 
 diff --git a/src-tauri/src/library/sidecars.rs b/src-tauri/src/library/sidecars.rs
-index b7b0d991..d7738664 100644
+index b6db3352..d63a10c1 100644
 --- a/src-tauri/src/library/sidecars.rs
 +++ b/src-tauri/src/library/sidecars.rs
-@@ -367,6 +367,15 @@ pub async fn apply_auto_lens_correction_to_paths(
+@@ -371,6 +371,15 @@ pub async fn apply_auto_lens_correction_to_paths(
                  {
                      obj.insert(key.to_string(), value);
                  }
