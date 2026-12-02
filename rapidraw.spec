@@ -12,18 +12,17 @@
 %global _lto_cflags %{nil}
 
 Name:           rapidraw
-Version:        1.7.1
+Version:        1.7.2
 Release:        1%{?dist}
 Summary:        GPU-accelerated RAW image editor with embedded lens correction
 License:        AGPL-3.0-only
 URL:            https://github.com/CyberTimon/RapidRAW
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/RapidRAW-%{version}.tar.gz
-# Teil B (PR #1687): Korrekturdaten aus der RAW-Datei (DNG-Opcodes, Panasonic).
-Patch0:         0001-Use-the-lens-correction-data-embedded-in-RAW-files.patch
-# Teil C (PR #1705, Issues #1688 und #1689): Lensfun-Rechenkette und Profilauswahl.
-Patch1:         0002-Evaluate-the-Lensfun-profiles-the-way-Lensfun-does.patch
-# Die Stapel-Aktion "Autom. Objektivkorrektur" nutzt die eingebetteten Daten wie das Linsen-Panel.
-Patch2:         0003-Prefer-embedded-lens-data-in-the-batch-auto-lens-cor.patch
+# PR #1687: DNG-Opcode-Liste 3 und Panasonic-Tag 0x0119. Die Vignettierung
+# aus Liste 2 wendet bereits der Dekoder an.
+Patch0:         0001-Use-the-DNG-list-3-and-Panasonic-lens-data-that-upst.patch
+# Issue #1689: je Korrekturtyp der passende Lensfun-Kalibrier-Eintrag.
+Patch1:         0002-Take-each-Lensfun-correction-type-from-the-matching-.patch
 
 ExclusiveArch:  x86_64 aarch64
 
@@ -52,9 +51,11 @@ Requires:       hicolor-icon-theme
 %description
 RapidRAW is a GPU-accelerated, non-destructive RAW image editor built with
 Tauri and Rust. This build adds two lens correction changes that are not yet
-in upstream: it reads the correction data that cameras embed in DNG and
-Panasonic RW2 files, and it evaluates Lensfun profiles the way Lensfun does,
-including the choice of the calibration entry by crop factor.
+in upstream: it reads the DNG opcode list 3 (distortion and lateral chromatic
+aberration) and the Panasonic tag 0x0119 that cameras embed in their RAW
+files, and it takes each Lensfun correction type from the calibration entry
+that matches the camera. In the auto mode each correction type falls back to
+Lensfun when the file does not carry it.
 
 %prep
 %autosetup -n RapidRAW-%{version} -p1
@@ -108,6 +109,12 @@ test -f %{buildroot}%{_prefix}/lib/RapidRAW/resources/libonnxruntime.so
 %{_metainfodir}/io.github.CyberTimon.RapidRAW.metainfo.xml
 
 %changelog
+* Wed Dec 02 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.7.2-1
+- Update auf RapidRAW 1.7.2 (Issue #4)
+- Nur noch zwei Patches: DNG-Liste-3/Panasonic (PR #1687) und Lensfun-Profilwahl (Issue #1689)
+- DNG-Liste-2-Vignettierung nicht mehr selbst anwenden (macht der Dekoder)
+- Auto-Modus faellt je Korrekturtyp auf Lensfun zurueck
+
 * Sun Nov 29 2026 Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com> - 1.7.1-1
 - Update auf RapidRAW 1.7.1, Patches auf die neue Modulstruktur portiert
 
