@@ -1,65 +1,38 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com>
-Date: Sun, 1 Nov 2026 08:53:15 +0100
-Subject: [PATCH 2/3] Evaluate the Lensfun profiles the way Lensfun does
+Date: Wed, 2 Dec 2026 12:56:05 +0100
+Subject: [PATCH 2/2] Take each Lensfun correction type from the matching
+ calibration entry
 
-The Lensfun distortion path used the wrong radius, the wrong coefficients
-and a constant factor of 2.5. It also picked an arbitrary profile when a
-lens had more than one entry. This addresses issues #1688 and #1689.
+A lens can have several entries in the Lensfun database, one per
+calibration sensor size. resolve() read every correction type from the one
+entry that Lensfun's lens detection returned. That entry is chosen by a
+crop score, not by the correction types it carries. A full frame lens on a
+crop body can therefore lose data: the Canon EF 50mm f/1.8 STM has one
+entry at crop factor 1.0 with distortion and TCA and one at 1.613 with
+vignetting only. On an APS-C body the 1.613 entry wins, so distortion and
+TCA were missing. This addresses the remaining part of issue #1689.
 
-Lensfun documents its coordinate systems in modifier.cpp. The Hugin models
-ptlens, poly3 and poly5 use r = 1 at the middle of the long edge, which is
-half the image height in landscape. Only the vignetting model "pa" uses
-r = 1 at the corner. RapidRAW used the half diagonal for both, so the
-vignetting was right and the distortion was not.
+Collect the entries that share maker and model, order them by the distance
+of their calibration crop factor to the camera, and take each correction
+type from the first entry that carries it. The radius scale follows the
+entry that provided the distortion.
 
-Lensfun also divides the Hugin terms by d = 1 - a - b - c before it applies
-them, so that the correction keeps the focal length. See
-rescale_polynomial_coefficients in mod-coord.cpp. Without that step every
-ptlens profile leaves the image corner untouched, because r = 1 is a fixed
-point of the raw polynomial. That covers 5546 of the 6423 distortion entries
-in the bundled database. The factor of 2.5 looks like a compensation for
-this.
+The radius normalization, the rescaled ptlens and poly3 terms and the crop
+score are already upstream since f9d95eaa. They are not part of this patch.
 
-Changes:
-
-- Read the distortion terms in the rescaled form. ptlens becomes
-  m(t) = 1 + k1*t + k2*t^2 + k3*t^3, the polynomial models become
-  m(t) = 1 + k1*t^2 + k2*t^4. poly3 gets its own scaling by (1 - k1)^3,
-  which it did not have before.
-- Add a radius scale to the profile,
-  t = r * hypot(aspect, 1) * lens_crop / camera_crop. It carries the Hugin
-  normalization and the crop factor of the calibration.
-- Drop the factor of 2.5.
-- Take each correction type from the entry whose crop factor is closest to
-  the camera. A lens can have one entry per calibration sensor size, and the
-  entry that matches the sensor may hold vignetting only. Canon EF 50mm
-  f/1.8 STM on an APS-C body lost its distortion data this way.
-- Look up the camera in the Lensfun database to get its crop factor.
-
-Values from an older sidecar file carry no radius scale. They keep the old
-evaluation, so an existing edit does not change.
-
-Verified against a second, independent source. The Lensfun profile
-"Leica / DMC-LX10 & compatibles (Standard)" at 8.8 mm and the values that a
-Panasonic DMC-LX15 writes into its RW2 file describe the same lens. With
-this change both agree within 0.15 percent over the whole radius. Before it
-they differed by up to 8.7 percent in shape and by 18 percent in scale.
-
-A test covers the adapter case that issue #1689 came from. Lensfun holds
-two entries for the Canon EF 50mm f/1.8 STM: the one at crop factor 1.0
-carries the distortion and the TCA, the one at 1.613 carries the vignetting
-only. On a Canon EOS M6 Mark II, which is an APS-C body, each correction
-type now comes from the entry that holds it, and the radius scale follows
-the entry that provided the distortion.
+A test covers the adapter case that issue #1689 came from. It checks the
+two Canon entries and asserts that each correction type comes from the
+entry that holds it. A second test covers a camera without a Lensfun
+entry, where the radius keeps the calibration scale.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 ---
- src-tauri/src/adjustments/lens_correction.rs | 320 ++++++++++++++++++-
- 1 file changed, 319 insertions(+), 1 deletion(-)
+ src-tauri/src/adjustments/lens_correction.rs | 199 ++++++++++++++++++-
+ 1 file changed, 198 insertions(+), 1 deletion(-)
 
 diff --git a/src-tauri/src/adjustments/lens_correction.rs b/src-tauri/src/adjustments/lens_correction.rs
-index 721597f0..3f22a303 100644
+index 36430c87..760d57ca 100644
 --- a/src-tauri/src/adjustments/lens_correction.rs
 +++ b/src-tauri/src/adjustments/lens_correction.rs
 @@ -576,6 +576,66 @@ impl LensDatabase {
@@ -96,9 +69,9 @@ index 721597f0..3f22a303 100644
 +    ///
 +    /// A lens can have several entries, one per calibration sensor size.
 +    /// Each correction type is taken from the entry whose crop factor is
-+    /// closest to the camera. This is what Lensfun does. Without it a full
-+    /// frame lens on a crop body can lose its distortion data, because the
-+    /// entry that matches the sensor may hold vignetting only.
++    /// closest to the camera. Without it a full frame lens on a crop body
++    /// can lose its distortion data, because the entry that matches the
++    /// sensor may hold vignetting only.
 +    fn merged_profile(&self, lens: &Lens, shot: &Shot, camera_crop: Option<f32>) -> LensProfile {
 +        let mut merged = LensProfile {
 +            distortion: None,
@@ -138,22 +111,13 @@ index 721597f0..3f22a303 100644
          let maker = lens.get_maker();
          let info = LensCorrectionInfo {
              model: lens.get_display_name(&self.lenses_for_maker(&maker)),
-@@ -920,3 +980,261 @@ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCo
-     }
-     resolve(path, &selection).map(|r| r.info.clone())
+@@ -905,6 +965,143 @@ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCo
+     resolve(reference.as_deref().unwrap_or(&path), &selection).map(|r| r.info.clone())
  }
-+
+ 
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
-+
-+    /// Evaluates the polynomial the way `WarpModel` does, for amount 1.0.
-+    /// `t` is the radius in the Hugin normalization of the profile.
-+    fn multiplier(polynomial: &[f64; 5], t: f64) -> f64 {
-+        let [c0, c1, c2, c3, c4] = *polynomial;
-+        let r = t / c0;
-+        1.0 + r * (c1 / c0) + r * r * (c2 / c0) + r * r * r * (c3 / c0) + r * r * r * r * (c4 / c0)
-+    }
 +
 +    fn shot() -> Shot {
 +        Shot {
@@ -173,119 +137,6 @@ index 721597f0..3f22a303 100644
 +        ))
 +        .expect("slr-canon.xml is part of the bundled database");
 +        quick_xml::de::from_str(&xml).expect("slr-canon.xml parses")
-+    }
-+
-+    #[test]
-+    fn ptlens_terms_are_divided_by_d() {
-+        // Leica DMC-LX10 & compatibles, 8.8 mm.
-+        let a = 0.0340763561797834;
-+        let b = -0.112939517866333;
-+        let c = -0.00478327940864424;
-+        let d = 1.0 - a - b - c;
-+
-+        let polynomial = distortion_polynomial("ptlens", [a, b, c]);
-+        assert!((polynomial[0] - d).abs() < 1e-12);
-+
-+        // m(t) = 1 + k1*t + k2*t^2 + k3*t^3 with k1 = c/d^2 and so on.
-+        let (k1, k2, k3) = (c / d.powi(2), b / d.powi(3), a / d.powi(4));
-+        for step in 1..=10 {
-+            let t = step as f64 / 10.0;
-+            let expected = 1.0 + k1 * t + k2 * t * t + k3 * t * t * t;
-+            let actual = multiplier(&polynomial, t);
-+            assert!(
-+                (actual - expected).abs() < 1e-12,
-+                "t = {}: {} instead of {}",
-+                t,
-+                actual,
-+                expected
-+            );
-+        }
-+    }
-+
-+    #[test]
-+    fn poly3_gets_its_own_scaling() {
-+        let k1 = -0.0042;
-+        let d = 1.0 - k1;
-+        let polynomial = distortion_polynomial("poly3", [k1, 0.0, 0.0]);
-+        assert!((polynomial[0] - d).abs() < 1e-12);
-+
-+        let rescaled = k1 / d.powi(3);
-+        for step in 1..=10 {
-+            let t = step as f64 / 10.0;
-+            let expected = 1.0 + rescaled * t * t;
-+            let actual = multiplier(&polynomial, t);
-+            assert!(
-+                (actual - expected).abs() < 1e-12,
-+                "t = {}: {} instead of {}",
-+                t,
-+                actual,
-+                expected
-+            );
-+        }
-+    }
-+
-+    #[test]
-+    fn poly5_is_used_as_it_is() {
-+        let (k1, k2) = (-0.01, 0.002);
-+        let polynomial = distortion_polynomial("poly5", [k1, k2, 0.0]);
-+        for step in 1..=10 {
-+            let t = step as f64 / 10.0;
-+            let expected = 1.0 + k1 * t * t + k2 * t.powi(4);
-+            let actual = multiplier(&polynomial, t);
-+            assert!(
-+                (actual - expected).abs() < 1e-12,
-+                "t = {}: {} instead of {}",
-+                t,
-+                actual,
-+                expected
-+            );
-+        }
-+    }
-+
-+    /// Cross check of two independent measurements of the same lens.
-+    ///
-+    /// The Lensfun profile `Leica / DMC-LX10 & compatibles (Standard)` at
-+    /// 8.8 mm and the values that a Panasonic DMC-LX15 writes into its RW2
-+    /// file describe the same lens. Evaluated correctly, both agree.
-+    #[test]
-+    fn lensfun_matches_the_embedded_panasonic_data() {
-+        let a = 0.0340763561797834;
-+        let b = -0.112939517866333;
-+        let c = -0.00478327940864424;
-+        let polynomial = distortion_polynomial("ptlens", [a, b, c]);
-+
-+        // Camera and calibration share the crop factor 2.73, so the scale is
-+        // the aspect term only.
-+        let scale = 1.5f64.hypot(1.0);
-+
-+        // Panasonic, tag 0x0119: a, b, c and the scale from the RW2 file.
-+        let (pa, pb, pc) = (0.2809448, -0.0426331, -0.00067138);
-+        let forward = |rd: f64| rd + pa * rd.powi(3) + pb * rd.powi(5) + pc * rd.powi(7);
-+        let solve = |ru: f64| {
-+            let mut rd = ru;
-+            for _ in 0..40 {
-+                let g = forward(rd) - ru;
-+                let gp =
-+                    1.0 + 3.0 * pa * rd.powi(2) + 5.0 * pb * rd.powi(4) + 7.0 * pc * rd.powi(6);
-+                rd -= g / gp;
-+            }
-+            rd
-+        };
-+
-+        for step in 1..=10 {
-+            let r = step as f64 / 10.0;
-+            let lensfun = multiplier(&polynomial, r * scale);
-+            let panasonic = solve(r) / r;
-+            let error = (lensfun / panasonic - 1.0).abs();
-+            assert!(
-+                error < 0.002,
-+                "r = {}: lensfun {}, panasonic {}, error {:.4} %",
-+                r,
-+                lensfun,
-+                panasonic,
-+                error * 100.0
-+            );
-+        }
 +    }
 +
 +    /// A full frame lens on a crop body, mounted through an adapter.
@@ -400,6 +251,10 @@ index 721597f0..3f22a303 100644
 +        );
 +    }
 +}
++
+ #[cfg(test)]
+ mod selection_tests {
+     use super::*;
 -- 
 2.56.1
 

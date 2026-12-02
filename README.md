@@ -1,17 +1,21 @@
 # RapidRAW als RPM (Fedora COPR)
 
 Dieses Repository baut [RapidRAW](https://github.com/CyberTimon/RapidRAW) als RPM aus dem Quellcode.
-Das Paket enthält drei Änderungen an der Linsenkorrektur, die upstream noch fehlen.
+Das Paket enthält zwei Änderungen an der Linsenkorrektur, die upstream noch fehlen.
 COPR baut das Paket und stellt es als `dnf`-Repository bereit:
 https://copr.fedorainfracloud.org/coprs/beneedict/rapidraw/
 
 ## Was das Paket anders macht als upstream
 
+Upstream v1.7.2 wendet beim Dekodieren die DNG-Opcode-Listen 1 und 2 an (damit auch
+`FixVignetteRadial`) und wertet Lensfun-Profile seit `f9d95eaa` mit korrektem Radius,
+umgerechneten `ptlens`-/`poly3`-Termen und Crop-Faktor aus. Diese Änderungen sind im
+Paket nicht enthalten.
+
 | Patch | Inhalt | Upstream |
 |---|---|---|
-| `0001-Use-the-lens-correction-data-embedded-in-RAW-files.patch` | Liest die Korrekturdaten aus der RAW-Datei: DNG-Opcodes (`WarpRectilinear`, `FixVignetteRadial`) und Panasonic-Tag `0x0119`. Neuer Modus „embedded“ im Linsen-Panel. | [PR #1687](https://github.com/CyberTimon/RapidRAW/pull/1687), Issue [#1289](https://github.com/CyberTimon/RapidRAW/issues/1289) |
-| `0002-Evaluate-the-Lensfun-profiles-the-way-Lensfun-does.patch` | Wertet Lensfun-Profile wie Lensfun aus: Radius-Maßstab, Umrechnung der `ptlens`-Terme, kein Faktor 2,5. Wählt je Korrekturtyp den Eintrag mit passendem Crop-Faktor. | [PR #1705](https://github.com/CyberTimon/RapidRAW/pull/1705), Issues [#1688](https://github.com/CyberTimon/RapidRAW/issues/1688), [#1689](https://github.com/CyberTimon/RapidRAW/issues/1689) |
-| `0003-Prefer-embedded-lens-data-in-the-batch-auto-lens-cor.patch` | Die Stapel-Aktion „Autom. Objektivkorrektur“ im Kontextmenü nutzt die eingebetteten Daten wie das Linsen-Panel. Vorher nahm sie nur Lensfun. | – |
+| `0001-Use-the-DNG-list-3-and-Panasonic-lens-data-that-upst.patch` | Liest die noch fehlenden eingebetteten Daten: DNG-Opcode-Liste 3 (`WarpRectilinear` mit Verzerrung und lateraler chromatischer Aberration) und Panasonic-Tag `0x0119` (Verzerrung, RW2/RWL). Die Vignettierung aus Liste 2 wird nicht erneut angewendet, weil der Dekoder sie schon korrigiert. Im Auto-Modus kommt jeder Korrekturtyp aus der RAW-Datei, wenn sie ihn enthält; sonst bleibt der Lensfun-Wert. | [PR #1687](https://github.com/CyberTimon/RapidRAW/pull/1687), Issue [#1289](https://github.com/CyberTimon/RapidRAW/issues/1289) |
+| `0002-Take-each-Lensfun-correction-type-from-the-matching-.patch` | Wählt je Korrekturtyp (Verzerrung, TCA, Vignettierung) den Kalibrier-Eintrag, dessen Crop-Faktor zur Kamera passt. Ein Vollformatobjektiv an einer Crop-Kamera verliert dadurch nicht mehr Verzerrung und TCA, wenn der sensorpassende Eintrag nur Vignettierung enthält. | Issue [#1689](https://github.com/CyberTimon/RapidRAW/issues/1689) |
 
 Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://github.com/CyberTimon/RapidRAW/pull/1686)) ist seit v1.6.4 upstream enthalten.
 
@@ -20,7 +24,7 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 | Datei | Zweck |
 |---|---|
 | `rapidraw.spec` | RPM-Spec. Der Bau lädt Crates, npm-Pakete und ONNX Runtime aus dem Internet. |
-| `0001-*.patch` bis `0003-*.patch` | Die Änderungen, erzeugt mit `git format-patch v<Version>..copr-<Version>`. |
+| `0001-*.patch`, `0002-*.patch` | Die Änderungen, erzeugt mit `git format-patch v<Version>..copr-<Version>`. |
 | `make-srpm.sh` | Lädt das Quellarchiv des Tags und erzeugt das SRPM in `out/`. |
 | `copr-custom.sh` | Skript für die COPR-Quellmethode „Custom“. Erzeugt Spec und Quellen in COPR. |
 | `scripts/rebase-patches.sh` | Wendet die Patches auf ein neues Tag an. |
@@ -38,10 +42,10 @@ Die Erkennung von Festobjektiven über den Lensfun-Mount ([PR #1686](https://git
 
 1. Erzeuge das SRPM: `./make-srpm.sh`
 2. Baue das RPM mit Netzwerk:
-   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.7.1-1.fc44.src.rpm`
+   `mock -r fedora-44-x86_64 --enable-network --rebuild out/rapidraw-1.7.2-1.fc44.src.rpm`
    Statt `fedora-44-x86_64` geht auch `fedora-45-x86_64`; Pfade unten dann entsprechend.
 3. Das RPM liegt danach in `/var/lib/mock/fedora-44-x86_64/result/`.
-4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.7.1-1.fc44.x86_64.rpm`
+4. Prüfe das RPM: `rpmlint /var/lib/mock/fedora-44-x86_64/result/rapidraw-1.7.2-1.fc44.x86_64.rpm`
 
 ## COPR einrichten (einmalig)
 

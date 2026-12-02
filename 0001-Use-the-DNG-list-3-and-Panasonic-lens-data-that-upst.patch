@@ -1,67 +1,72 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Benedikt Nimmervoll <nimmervoll.benedikt+copr@gmail.com>
-Date: Sun, 1 Nov 2026 08:53:15 +0100
-Subject: [PATCH 1/3] Use the lens correction data embedded in RAW files
+Date: Wed, 2 Dec 2026 12:55:59 +0100
+Subject: [PATCH 1/2] Use the DNG list 3 and Panasonic lens data that upstream
+ still ignores
 
 Many cameras write the correction values for their lens into the RAW file.
 These values come from the manufacturer and are usually more exact than a
-measured third party database. RapidRAW ignored them and used Lensfun only.
+measured third party database. Upstream v1.7.2 already applies the DNG
+opcode lists 1 and 2 while decoding, which covers FixVignetteRadial. Two
+sources are still unused: the DNG opcode list 3 with WarpRectilinear and
+the Panasonic tag 0x0119.
 
-Add the module embedded_lens_correction. It reads the data and converts it
-into one vendor independent table over the normalized radius. Each vendor
-adapter fills only that table. The image pipeline does not know the vendors.
-A new vendor needs one adapt_* function and one branch in
-load_embedded_profile.
+Add the module embedded_lens_correction. It converts the data into one
+vendor independent table over the normalized radius. Each vendor adapter
+fills only that table. A new vendor needs one adapt_* function and one
+branch in load_embedded_profile.
 
 Two adapters:
 
-- DNG opcodes, an open standard. WarpRectilinear (id 1) gives distortion and
-  lateral chromatic aberration, FixVignetteRadial (id 3) gives the
-  vignetting. Both opcode lists are read.
+- DNG opcode list 3. WarpRectilinear gives the distortion and the lateral
+  chromatic aberration. The vignetting opcode in list 2 is not read: the
+  decoder already applies it, and a second gain would double the
+  correction.
 - Panasonic tag 0x0119 in RW2 and RWL. It gives the distortion. Newton's
   method inverts the forward formula, because the pipeline needs the source
   radius for a given corrected radius.
 
-The lens correction panel gets a third mode, "embedded". Auto detection now
-prefers the embedded data and falls back to Lensfun. The status line names
-the source. The profile is not written to the sidecar file, because the
-values are already in the RAW file. It is read once per file and cached in
-memory.
+The render pipeline takes each correction type from the embedded table when
+the file carries it and keeps the Lensfun value otherwise. In the auto mode
+the table therefore no longer suppresses Lensfun as a whole: a Panasonic
+file keeps its Lensfun vignetting and TCA, a DNG without distortion keeps
+the Lensfun distortion. The panel names both sources. The profile is not
+written to the sidecar file, because the values are already in the RAW file.
+It is read once per file and cached in memory.
 
-The sliders for distortion, chromatic aberration and vignetting keep working.
-On the embedded path they blend between 1.0 and the table value, without the
+The sliders for distortion and chromatic aberration keep working. On the
+embedded path they blend between 1.0 and the table value, without the
 amplification that the Lensfun path applies.
 
 Verified against two real files. Panasonic DMC-LX15 at 8.8 mm gives a
-multiplier of 0.847723 at the corner. The shape of that curve matches the
-independent Lensfun measurement of the same lens within 1.1 percent.
+multiplier of 0.847723 at the corner.
 
 Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
 ---
- .../adjustments/embedded_lens_correction.rs   | 727 ++++++++++++++++++
- src-tauri/src/adjustments/lens_correction.rs  |  47 +-
+ .../adjustments/embedded_lens_correction.rs   | 681 ++++++++++++++++++
+ src-tauri/src/adjustments/lens_correction.rs  |  69 +-
  src-tauri/src/adjustments/mod.rs              |   1 +
  src-tauri/src/effects/fog.rs                  |   2 +-
  src-tauri/src/effects/lens_blur.rs            |   2 +-
- src-tauri/src/effects/maps.rs                 |  27 +-
+ src-tauri/src/effects/maps.rs                 |  23 +-
  src-tauri/src/effects/relight.rs              |   2 +-
  src-tauri/src/lib.rs                          |   1 +
  src-tauri/src/metadata/sidecar.rs             |  11 +
  src-tauri/src/render/cache_utils.rs           |   1 +
- src-tauri/src/render/geometry.rs              | 362 ++++++++-
- src/components/panel/right/CropPanel.tsx      |  86 ++-
+ src-tauri/src/render/geometry.rs              | 322 ++++++++-
+ src/components/panel/right/CropPanel.tsx      |  71 +-
  src/i18n/locales/de.json                      |   2 +
  src/i18n/locales/en.json                      |   2 +
- src/utils/adjustments.ts                      |  17 +-
- 15 files changed, 1244 insertions(+), 46 deletions(-)
+ src/utils/adjustments.ts                      |  16 +-
+ 15 files changed, 1162 insertions(+), 44 deletions(-)
  create mode 100644 src-tauri/src/adjustments/embedded_lens_correction.rs
 
 diff --git a/src-tauri/src/adjustments/embedded_lens_correction.rs b/src-tauri/src/adjustments/embedded_lens_correction.rs
 new file mode 100644
-index 00000000..9489dc00
+index 00000000..7c388318
 --- /dev/null
 +++ b/src-tauri/src/adjustments/embedded_lens_correction.rs
-@@ -0,0 +1,727 @@
+@@ -0,0 +1,681 @@
 +//! Lens correction data embedded in RAW files by the camera manufacturer.
 +//!
 +//! Each vendor adapter fills the same table in [`EmbeddedLensProfile`]. The
@@ -69,9 +74,10 @@ index 00000000..9489dc00
 +//! `adapt_*` function and one branch in [`load_embedded_profile`].
 +//!
 +//! Format references:
-+//! - DNG: Adobe DNG Specification 1.7, "Opcode List". Opcodes
-+//!   `WarpRectilinear` (id 1) and `FixVignetteRadial` (id 3). Cross-checked
-+//!   against the Adobe DNG SDK, `dng_opcodes.cpp`.
++//! - DNG: Adobe DNG Specification 1.7, "Opcode List". Only `WarpRectilinear`
++//!   (id 1) is read. It carries the distortion and the lateral chromatic
++//!   aberration. The vignetting opcode `FixVignetteRadial` (id 3) is not read:
++//!   the decoder applies the opcode lists 1 and 2 itself.
 +//! - Panasonic: tag 0x0119, as decoded by ExifTool (`Panasonic.pm`,
 +//!   `DistortionInfo`) and darktable (`dt_image_correction_data_t`).
 +//!
@@ -90,12 +96,10 @@ index 00000000..9489dc00
 +
 +pub const PROFILE_KNOTS: usize = 64;
 +
-+const TAG_OPCODE_LIST_2: u16 = 51009;
 +const TAG_OPCODE_LIST_3: u16 = 51022;
 +const TAG_PANASONIC_DISTORTION: u16 = 0x0119;
 +
 +const OPCODE_WARP_RECTILINEAR: u32 = 1;
-+const OPCODE_FIX_VIGNETTE_RADIAL: u32 = 3;
 +
 +const CACHE_LIMIT: usize = 64;
 +
@@ -109,11 +113,8 @@ index 00000000..9489dc00
 +    /// Multiplier Rd/Ru per channel, in the order R, G, B. This covers
 +    /// distortion and lateral chromatic aberration.
 +    pub radial: [Vec<f32>; 3],
-+    /// Gain that compensates the vignetting.
-+    pub vignette: Vec<f32>,
 +    pub has_distortion: bool,
 +    pub has_tca: bool,
-+    pub has_vignette: bool,
 +}
 +
 +/// Summary for the user interface. The tables stay in the backend.
@@ -123,7 +124,6 @@ index 00000000..9489dc00
 +    pub source: String,
 +    pub has_distortion: bool,
 +    pub has_tca: bool,
-+    pub has_vignette: bool,
 +}
 +
 +impl EmbeddedLensProfile {
@@ -135,10 +135,8 @@ index 00000000..9489dc00
 +                vec![1.0; PROFILE_KNOTS],
 +                vec![1.0; PROFILE_KNOTS],
 +            ],
-+            vignette: vec![1.0; PROFILE_KNOTS],
 +            has_distortion: false,
 +            has_tca: false,
-+            has_vignette: false,
 +        }
 +    }
 +
@@ -149,11 +147,10 @@ index 00000000..9489dc00
 +            .iter()
 +            .zip(self.radial[0].iter().zip(self.radial[2].iter()))
 +            .any(|(g, (r, b))| (r - g).abs() > EPS || (b - g).abs() > EPS);
-+        self.has_vignette = self.vignette.iter().any(|v| (v - 1.0).abs() > EPS);
 +    }
 +
-+    fn is_empty(&self) -> bool {
-+        !self.has_distortion && !self.has_tca && !self.has_vignette
++    pub fn is_empty(&self) -> bool {
++        !self.has_distortion && !self.has_tca
 +    }
 +
 +    pub fn info(&self) -> EmbeddedLensProfileInfo {
@@ -161,7 +158,6 @@ index 00000000..9489dc00
 +            source: self.source.clone(),
 +            has_distortion: self.has_distortion,
 +            has_tca: self.has_tca,
-+            has_vignette: self.has_vignette,
 +        }
 +    }
 +
@@ -169,11 +165,6 @@ index 00000000..9489dc00
 +    #[inline]
 +    pub fn radial_at(&self, plane: usize, r: f32) -> f32 {
 +        sample_curve(&self.radial[plane.min(2)], r)
-+    }
-+
-+    #[inline]
-+    pub fn vignette_at(&self, r: f32) -> f32 {
-+        sample_curve(&self.vignette, r)
 +    }
 +}
 +
@@ -298,45 +289,30 @@ index 00000000..9489dc00
 +
 +fn adapt_dng(tiff: &GenericTiffReader) -> Option<EmbeddedLensProfile> {
 +    let mut warp: Option<WarpRectilinear> = None;
-+    let mut vignette: Option<[f64; 5]> = None;
 +
-+    for tag in [TAG_OPCODE_LIST_2, TAG_OPCODE_LIST_3] {
-+        for ifd in tiff.find_ifds_with_tag(tag) {
-+            let Some(entry) = ifd.get_entry(tag) else {
-+                continue;
-+            };
-+            let buf: &[u8] = match &entry.value {
-+                Value::Undefined(v) => v,
-+                Value::Byte(v) => v,
-+                _ => continue,
-+            };
-+            parse_opcode_list(buf, &mut warp, &mut vignette);
-+        }
++    // Only list 3 is read. The decoder applies the opcode lists 1 and 2,
++    // thus a second evaluation of `FixVignetteRadial` would double the
++    // vignetting correction.
++    for ifd in tiff.find_ifds_with_tag(TAG_OPCODE_LIST_3) {
++        let Some(entry) = ifd.get_entry(TAG_OPCODE_LIST_3) else {
++            continue;
++        };
++        let buf: &[u8] = match &entry.value {
++            Value::Undefined(v) => v,
++            Value::Byte(v) => v,
++            _ => continue,
++        };
++        parse_opcode_list(buf, &mut warp);
 +    }
 +
-+    if warp.is_none() && vignette.is_none() {
-+        return None;
-+    }
++    let warp = warp?;
 +
 +    let mut profile = EmbeddedLensProfile::neutral("DNG");
-+
-+    if let Some(warp) = warp {
-+        for i in 0..PROFILE_KNOTS {
-+            let r2 = knot_radius(i).powi(2);
-+            for plane in 0..3 {
-+                let c = warp.coeff[plane];
-+                profile.radial[plane][i] = (c[0] + r2 * (c[1] + r2 * (c[2] + r2 * c[3]))) as f32;
-+            }
-+        }
-+    }
-+
-+    if let Some(k) = vignette {
-+        for i in 0..PROFILE_KNOTS {
-+            let r2 = knot_radius(i).powi(2);
-+            // g = 1 + k0*r^2 + k1*r^4 + k2*r^6 + k3*r^8 + k4*r^10.
-+            // The DNG reader multiplies the pixel value by this gain.
-+            profile.vignette[i] =
-+                (1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))) as f32;
++    for i in 0..PROFILE_KNOTS {
++        let r2 = knot_radius(i).powi(2);
++        for plane in 0..3 {
++            let c = warp.coeff[plane];
++            profile.radial[plane][i] = (c[0] + r2 * (c[1] + r2 * (c[2] + r2 * c[3]))) as f32;
 +        }
 +    }
 +
@@ -349,11 +325,7 @@ index 00000000..9489dc00
 +
 +/// Reads a DNG opcode list. The content is big endian, whatever the byte
 +/// order of the file is.
-+fn parse_opcode_list(
-+    buf: &[u8],
-+    warp: &mut Option<WarpRectilinear>,
-+    vignette: &mut Option<[f64; 5]>,
-+) {
++fn parse_opcode_list(buf: &[u8], warp: &mut Option<WarpRectilinear>) {
 +    let Some(count) = be_u32(buf, 0) else {
 +        return;
 +    };
@@ -375,12 +347,8 @@ index 00000000..9489dc00
 +            return;
 +        };
 +
-+        match id {
-+            OPCODE_WARP_RECTILINEAR if warp.is_none() => *warp = parse_warp_rectilinear(params),
-+            OPCODE_FIX_VIGNETTE_RADIAL if vignette.is_none() => {
-+                *vignette = parse_fix_vignette_radial(params)
-+            }
-+            _ => {}
++        if id == OPCODE_WARP_RECTILINEAR && warp.is_none() {
++            *warp = parse_warp_rectilinear(params);
 +        }
 +
 +        off = end;
@@ -407,14 +375,6 @@ index 00000000..9489dc00
 +    }
 +
 +    Some(WarpRectilinear { coeff })
-+}
-+
-+fn parse_fix_vignette_radial(params: &[u8]) -> Option<[f64; 5]> {
-+    let mut k = [0.0f64; 5];
-+    for (i, slot) in k.iter_mut().enumerate() {
-+        *slot = be_f64(params, 8 * i)?;
-+    }
-+    Some(k)
 +}
 +
 +#[derive(Debug, Clone, Copy, PartialEq)]
@@ -448,7 +408,7 @@ index 00000000..9489dc00
 +        profile.radial[2][i] = m;
 +    }
 +
-+    // Panasonic gives no data for vignetting and chromatic aberration.
++    // Panasonic gives no data for chromatic aberration.
 +    profile.detect_features();
 +    if profile.is_empty() {
 +        return None;
@@ -583,7 +543,6 @@ index 00000000..9489dc00
 +        assert!((profile.radial_at(1, 1.0) - 0.847723).abs() < 1e-4);
 +        assert!(profile.has_distortion);
 +        assert!(!profile.has_tca);
-+        assert!(!profile.has_vignette);
 +    }
 +
 +    #[test]
@@ -632,7 +591,7 @@ index 00000000..9489dc00
 +    }
 +
 +    #[test]
-+    fn dng_opcode_list_is_read() {
++    fn dng_warp_rectilinear_is_read() {
 +        // Values from a real file of an Autel Robotics XL724 drone.
 +        let warp = warp_params(
 +            &[
@@ -642,29 +601,35 @@ index 00000000..9489dc00
 +            ],
 +            [0.5, 0.5],
 +        );
-+        let vig = vignette_params([0.38870047, 0.0, 0.0, 0.0, 0.23910276], [0.5, 0.5]);
-+
 +        let list3 = build_opcode_list(&[(OPCODE_WARP_RECTILINEAR, warp)]);
-+        let list2 = build_opcode_list(&[(OPCODE_FIX_VIGNETTE_RADIAL, vig)]);
 +
 +        let mut w = None;
-+        let mut v = None;
-+        parse_opcode_list(&list2, &mut w, &mut v);
-+        parse_opcode_list(&list3, &mut w, &mut v);
++        parse_opcode_list(&list3, &mut w);
 +
 +        let w = w.expect("WarpRectilinear must be read");
 +        assert!((w.coeff[0][0] - 1.00011940).abs() < 1e-12);
 +        assert!((w.coeff[1][0] - 1.0).abs() < 1e-12);
 +        assert!((w.coeff[2][3] - -0.00007397).abs() < 1e-12);
++    }
 +
-+        let v = v.expect("FixVignetteRadial must be read");
-+        assert!((v[0] - 0.38870047).abs() < 1e-12);
-+        assert!((v[4] - 0.23910276).abs() < 1e-12);
++    /// The vignetting opcode of list 2 must stay untouched. The decoder
++    /// already applies it, so reading it here would correct the vignetting
++    /// twice.
++    #[test]
++    fn dng_fix_vignette_opcode_is_ignored() {
++        let vig = vignette_params([0.38870047, 0.0, 0.0, 0.0, 0.23910276], [0.5, 0.5]);
++        let list2 = build_opcode_list(&[(3, vig.clone())]);
 +
-+        // The gain at the corner must brighten, not darken.
-+        let gain = 1.0 + v[0] + v[1] + v[2] + v[3] + v[4];
-+        assert!(gain > 1.0, "gain = {}", gain);
-+        assert!((gain - 1.62780323).abs() < 1e-6);
++        let mut w = None;
++        parse_opcode_list(&list2, &mut w);
++        assert!(w.is_none(), "FixVignetteRadial must not give a warp table");
++
++        // A warp entry next to a vignette entry is still read.
++        let warp = warp_params(&[[1.0, -0.05, 0.01, 0.0, 0.0, 0.0]], [0.5, 0.5]);
++        let mixed = build_opcode_list(&[(3, vig), (OPCODE_WARP_RECTILINEAR, warp)]);
++        let mut w = None;
++        parse_opcode_list(&mixed, &mut w);
++        assert!(w.is_some(), "WarpRectilinear next to a vignette entry");
 +    }
 +
 +    #[test]
@@ -672,12 +637,10 @@ index 00000000..9489dc00
 +        let warp = warp_params(&[[1.0, -0.05, 0.01, 0.0, 0.0, 0.0]], [0.5, 0.5]);
 +        let list = build_opcode_list(&[(OPCODE_WARP_RECTILINEAR, warp)]);
 +        let mut w = None;
-+        let mut v = None;
-+        parse_opcode_list(&list, &mut w, &mut v);
++        parse_opcode_list(&list, &mut w);
 +        let w = w.unwrap();
 +        assert_eq!(w.coeff[0], w.coeff[1]);
 +        assert_eq!(w.coeff[1], w.coeff[2]);
-+        assert!(v.is_none());
 +    }
 +
 +    #[test]
@@ -686,8 +649,7 @@ index 00000000..9489dc00
 +        let list = build_opcode_list(&[(OPCODE_WARP_RECTILINEAR, warp)]);
 +        for cut in 0..list.len() {
 +            let mut w = None;
-+            let mut v = None;
-+            parse_opcode_list(&list[..cut], &mut w, &mut v);
++            parse_opcode_list(&list[..cut], &mut w);
 +        }
 +    }
 +
@@ -713,7 +675,6 @@ index 00000000..9489dc00
 +            .unwrap_or_else(|| panic!("{} must give embedded data", path));
 +        assert_eq!(profile.source, expected_source);
 +        assert_eq!(profile.radial[0].len(), PROFILE_KNOTS);
-+        assert_eq!(profile.vignette.len(), PROFILE_KNOTS);
 +
 +        // The green channel carries the distortion. There is no distortion
 +        // at the image center.
@@ -740,17 +701,15 @@ index 00000000..9489dc00
 +        }
 +
 +        eprintln!(
-+            "{}: source {}, distortion {}, tca {}, vignette {}, \
-+             multiplier at edge R={:.6} G={:.6} B={:.6}, vignette at edge {:.6}",
++            "{}: source {}, distortion {}, tca {}, \
++             multiplier at edge R={:.6} G={:.6} B={:.6}",
 +            path,
 +            profile.source,
 +            profile.has_distortion,
 +            profile.has_tca,
-+            profile.has_vignette,
 +            profile.radial_at(0, 1.0),
 +            profile.radial_at(1, 1.0),
 +            profile.radial_at(2, 1.0),
-+            profile.vignette_at(1.0),
 +        );
 +    }
 +
@@ -790,10 +749,10 @@ index 00000000..9489dc00
 +    }
 +}
 diff --git a/src-tauri/src/adjustments/lens_correction.rs b/src-tauri/src/adjustments/lens_correction.rs
-index 08e0a93d..721597f0 100644
+index 08e0a93d..36430c87 100644
 --- a/src-tauri/src/adjustments/lens_correction.rs
 +++ b/src-tauri/src/adjustments/lens_correction.rs
-@@ -742,21 +742,25 @@ pub fn remember_shot(path: &str, shot: Shot) {
+@@ -742,21 +742,26 @@ pub fn remember_shot(path: &str, shot: Shot) {
  }
  
  fn lens_selection(adjustments: &Value) -> Option<Option<(String, String)>> {
@@ -814,7 +773,8 @@ index 08e0a93d..721597f0 100644
 -            .map(str::to_string)
 -    };
 -    Some(Some((name("lensMaker")?, name("lensModel")?)))
-+        // The values come from the RAW file, no Lensfun profile applies.
++        // Old sidecars asked for the embedded data only. The panel writes
++        // `auto` now, with Lensfun as the per-correction fallback.
 +        "embedded" => None,
 +        "auto" => Some(None),
 +        _ => {
@@ -831,38 +791,50 @@ index 08e0a93d..721597f0 100644
  }
  
  fn resolve(path: &str, adjustments: &Value) -> Option<Arc<ResolvedLens>> {
-@@ -785,6 +789,16 @@ pub fn same_lens_selection(a: &Value, b: &Value) -> bool {
- }
- 
- pub fn lens_profile(path: &str, adjustments: &Value) -> Option<LensProfile> {
-+    // Auto detection prefers the data embedded in the RAW file and falls
-+    // back to Lensfun. Mode `embedded` never uses a Lensfun profile.
-+    if adjustments
-+        .get("lensCorrectionMode")
-+        .and_then(Value::as_str)
-+        == Some("auto")
-+        && crate::adjustments::embedded_lens_correction::cached_profile(path).is_some()
-+    {
-+        return None;
-+    }
-     resolve(path, adjustments).map(|r| r.profile.clone())
- }
- 
-@@ -896,6 +910,13 @@ pub fn get_lensfun_lenses_for_maker(maker: String) -> Result<Vec<String>, String
- 
- #[tauri::command]
- pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCorrectionInfo> {
-+    // Auto detection prefers the data embedded in the RAW file.
+@@ -899,3 +904,43 @@ pub fn get_lens_correction_info(path: String, selection: Value) -> Option<LensCo
      let reference = crate::video::timelapse::frame_path(&parse_virtual_path(&path).0, None);
--    resolve(reference.as_deref().unwrap_or(&path), &selection).map(|r| r.info.clone())
-+    let path = reference.as_deref().unwrap_or(&path);
-+    if selection.get("lensCorrectionMode").and_then(Value::as_str) == Some("auto")
-+        && crate::adjustments::embedded_lens_correction::cached_profile(path).is_some()
-+    {
-+        return None;
-+    }
-+    resolve(path, &selection).map(|r| r.info.clone())
+     resolve(reference.as_deref().unwrap_or(&path), &selection).map(|r| r.info.clone())
  }
++
++#[cfg(test)]
++mod selection_tests {
++    use super::*;
++    use serde_json::json;
++
++    /// The auto mode has to keep Lensfun available. The render pipeline
++    /// merges both sources per correction type, so a present embedded
++    /// profile must not suppress the Lensfun lookup.
++    #[test]
++    fn auto_detection_keeps_lensfun_available() {
++        let adjustments = json!({ "lensCorrectionMode": "auto" });
++        assert_eq!(lens_selection(&adjustments), Some(None));
++    }
++
++    #[test]
++    fn embedded_mode_has_no_lensfun_selection() {
++        let adjustments = json!({ "lensCorrectionMode": "embedded" });
++        assert_eq!(lens_selection(&adjustments), None);
++    }
++
++    #[test]
++    fn manual_mode_requires_a_named_lens() {
++        assert_eq!(
++            lens_selection(&json!({ "lensCorrectionMode": "manual" })),
++            None
++        );
++        assert_eq!(
++            lens_selection(&json!({
++                "lensCorrectionMode": "manual",
++                "lensMaker": "Canon",
++                "lensModel": "Canon EF 50mm f/1.8 STM",
++            })),
++            Some(Some((
++                "Canon".to_string(),
++                "Canon EF 50mm f/1.8 STM".to_string()
++            )))
++        );
++    }
++}
 diff --git a/src-tauri/src/adjustments/mod.rs b/src-tauri/src/adjustments/mod.rs
 index 9a20702e..de9ab888 100644
 --- a/src-tauri/src/adjustments/mod.rs
@@ -902,7 +874,7 @@ index 594854f2..e3eb34f4 100644
          max_radius,
          shape: adjustments["lensBlurShape"]
 diff --git a/src-tauri/src/effects/maps.rs b/src-tauri/src/effects/maps.rs
-index 8374bba9..83731841 100644
+index 8374bba9..03570a83 100644
 --- a/src-tauri/src/effects/maps.rs
 +++ b/src-tauri/src/effects/maps.rs
 @@ -257,7 +257,11 @@ fn frame_stream(data_url: &str) -> Option<&str> {
@@ -918,7 +890,7 @@ index 8374bba9..83731841 100644
      let key = |identity: &str| {
          let mut hasher = DefaultHasher::new();
          identity.hash(&mut hasher);
-@@ -269,6 +273,23 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> MapKey
+@@ -269,6 +273,19 @@ pub fn effect_map_key(data_url: &str, adjustments: &serde_json::Value) -> MapKey
                  }
              }
          }
@@ -932,17 +904,13 @@ index 8374bba9..83731841 100644
 +                    value.to_bits().hash(&mut hasher);
 +                }
 +            }
-+            for value in &profile.vignette {
-+                value.to_bits().hash(&mut hasher);
-+            }
 +            profile.has_distortion.hash(&mut hasher);
 +            profile.has_tca.hash(&mut hasher);
-+            profile.has_vignette.hash(&mut hasher);
 +        }
          hasher.finish()
      };
      let version = key(data_url);
-@@ -285,7 +306,7 @@ pub fn resolve_luma_map(
+@@ -285,7 +302,7 @@ pub fn resolve_luma_map(
  ) -> Option<Arc<GrayImage>> {
      cached_map(
          &LUMA_MAP_CACHE,
@@ -951,7 +919,7 @@ index 8374bba9..83731841 100644
          || {
              let map = decode_data_url(data_url)?;
              Some(if is_source_space_map(data_url) {
-@@ -304,7 +325,7 @@ pub fn resolve_rgba_map(
+@@ -304,7 +321,7 @@ pub fn resolve_rgba_map(
  ) -> Option<Arc<RgbaImage>> {
      cached_map(
          &RGBA_MAP_CACHE,
@@ -1018,7 +986,7 @@ index ab25b70c..ae536bd9 100644
 +    crate::adjustments::embedded_lens_correction::clear_profile_cache();
  }
 diff --git a/src-tauri/src/render/geometry.rs b/src-tauri/src/render/geometry.rs
-index bc1e46f1..6b3c63b6 100644
+index bc1e46f1..65fc9ac1 100644
 --- a/src-tauri/src/render/geometry.rs
 +++ b/src-tauri/src/render/geometry.rs
 @@ -1,3 +1,4 @@
@@ -1034,18 +1002,19 @@ index bc1e46f1..6b3c63b6 100644
  
  #[derive(Serialize, Deserialize, Debug, Clone, Copy)]
  pub struct Crop {
-@@ -41,6 +43,10 @@ pub struct GeometryParams {
+@@ -41,6 +43,11 @@ pub struct GeometryParams {
      pub guided_lines: Vec<GuideLine>,
      #[serde(default)]
      pub guided_perspective_enabled: bool,
 +    /// Correction data embedded in the RAW file. If this field is set, the
-+    /// table replaces the Lensfun polynomial.
++    /// table replaces the Lensfun polynomial for the correction types that
++    /// it carries. The other types keep the Lensfun values.
 +    #[serde(skip)]
 +    pub embedded: Option<Arc<EmbeddedLensProfile>>,
  }
  
  impl Default for GeometryParams {
-@@ -63,6 +69,7 @@ impl Default for GeometryParams {
+@@ -63,6 +70,7 @@ impl Default for GeometryParams {
              lens: None,
              guided_lines: Vec::new(),
              guided_perspective_enabled: false,
@@ -1053,7 +1022,7 @@ index bc1e46f1..6b3c63b6 100644
          }
      }
  }
-@@ -96,10 +103,30 @@ pub fn get_geometry_params_from_json(
+@@ -96,10 +104,31 @@ pub fn get_geometry_params_from_json(
  ) -> GeometryParams {
      GeometryParams {
          lens: lens_profile(path, adjustments),
@@ -1064,8 +1033,9 @@ index bc1e46f1..6b3c63b6 100644
  
 +/// Reads the correction data that is embedded in the RAW file.
 +///
-+/// The mode `embedded` uses the table only. The mode `auto` prefers it and
-+/// falls back to Lensfun, which `lens_profile` handles.
++/// The mode `embedded` uses the table only. The mode `auto` prefers it per
++/// correction type and keeps the Lensfun profile for the types that the
++/// table does not carry.
 +fn embedded_profile(
 +    path: &str,
 +    adjustments: &serde_json::Value,
@@ -1084,7 +1054,7 @@ index bc1e46f1..6b3c63b6 100644
  pub fn user_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
      let guided = adjustments.get("guidedPerspective");
      let guided_perspective_enabled = guided
-@@ -137,6 +164,7 @@ pub fn user_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
+@@ -137,6 +166,7 @@ pub fn user_geometry_params(adjustments: &serde_json::Value) -> GeometryParams {
          lens: None,
          guided_lines,
          guided_perspective_enabled,
@@ -1092,41 +1062,37 @@ index bc1e46f1..6b3c63b6 100644
      }
  }
  
-@@ -362,6 +390,15 @@ pub struct WarpModel {
+@@ -362,6 +392,14 @@ pub struct WarpModel {
      pub vignette_scale: f64,
      pub vignette_amount: f64,
      pub has_vignetting: bool,
 +    half_diagonal: f64,
 +    /// Table with the correction data from the RAW file. It replaces the
-+    /// Lensfun polynomial for the channels that it carries.
++    /// Lensfun polynomial for the correction types that it carries.
 +    embedded: Option<Arc<EmbeddedLensProfile>>,
 +    embedded_distortion: bool,
 +    embedded_tca: bool,
-+    embedded_vignette: bool,
 +    embedded_dist_amount: f64,
 +    embedded_tca_amount: f64,
  }
  
  impl WarpModel {
-@@ -389,6 +426,17 @@ impl WarpModel {
+@@ -389,6 +427,14 @@ impl WarpModel {
                  (tca_channel(t[0], t[2], t[4]), tca_channel(t[1], t[3], t[5]))
              });
  
 +        let embedded = params
 +            .embedded
 +            .clone()
-+            .filter(|p| p.has_distortion || p.has_tca || p.has_vignette);
++            .filter(|p| p.has_distortion || p.has_tca);
 +        let embedded_distortion =
 +            embedded.as_ref().is_some_and(|p| p.has_distortion) && params.lens_distortion_enabled;
 +        let embedded_tca = embedded.as_ref().is_some_and(|p| p.has_tca) && params.lens_tca_enabled;
-+        let embedded_vignette = embedded.as_ref().is_some_and(|p| p.has_vignette)
-+            && params.lens_vignette_enabled
-+            && params.lens_vignette_amount > 0.01;
 +
          let mut model = Self {
              forward,
              inverse,
-@@ -398,16 +446,23 @@ impl WarpModel {
+@@ -398,16 +444,22 @@ impl WarpModel {
              k_distortion: (params.distortion as f64 / 100.0) * 2.5,
              lens_k,
              lens_scale,
@@ -1141,19 +1107,17 @@ index bc1e46f1..6b3c63b6 100644
              vignette_k: params.lens_vignetting().copied().unwrap_or_default(),
              vignette_scale: lens.map_or(0.0, |l| l.vignetting_scale) / half_diagonal,
              vignette_amount: params.lens_vignette_amount as f64,
--            has_vignetting: params.lens_vignetting().is_some(),
-+            has_vignetting: params.lens_vignetting().is_some() || embedded_vignette,
+             has_vignetting: params.lens_vignetting().is_some(),
 +            half_diagonal,
 +            embedded,
 +            embedded_distortion,
 +            embedded_tca,
-+            embedded_vignette,
 +            embedded_dist_amount: params.lens_distortion_amount as f64,
 +            embedded_tca_amount: params.lens_tca_amount as f64,
          };
          model.auto_crop_scale = model.compute_auto_crop_scale();
          model
-@@ -415,7 +470,16 @@ impl WarpModel {
+@@ -415,7 +467,16 @@ impl WarpModel {
  
      fn radial_factor(&self, radius: f64) -> f64 {
          let user = 1.0 + self.k_distortion * radius * radius * self.max_radius_sq_inv;
@@ -1171,7 +1135,7 @@ index bc1e46f1..6b3c63b6 100644
          let [k1, k2, k3, k4] = self.lens_k;
          user * (1.0 + r * (k1 + r * (k2 + r * (k3 + r * k4))))
      }
-@@ -496,7 +560,34 @@ impl WarpModel {
+@@ -496,6 +557,25 @@ impl WarpModel {
          (scale(self.tca_red), scale(self.tca_blue))
      }
  
@@ -1195,18 +1159,9 @@ index bc1e46f1..6b3c63b6 100644
 +    }
 +
      fn vignette_gain(&self, dx: f64, dy: f64) -> f32 {
-+        if self.embedded_vignette {
-+            // The table already gives the final gain. The slider only
-+            // blends between 1.0 and that value.
-+            let profile = self.embedded.as_ref().expect("checked in new()");
-+            let r = (dx.hypot(dy) / self.half_diagonal) as f32;
-+            let gain = profile.vignette_at(r) as f64;
-+            return (1.0 + (gain - 1.0) * self.vignette_amount) as f32;
-+        }
          let r = dx.hypot(dy) * self.vignette_scale;
          let r2 = r * r;
-         let [k1, k2, k3] = self.vignette_k;
-@@ -551,12 +642,18 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
+@@ -551,12 +631,18 @@ pub fn warp_image_geometry(image: &DynamicImage, params: GeometryParams) -> Dyna
                      continue;
                  }
                  let inv_z = 1.0 / current_vec.z as f64;
@@ -1228,15 +1183,14 @@ index bc1e46f1..6b3c63b6 100644
                      interpolate_pixel_with_tca(&tca_ctx, src_x, src_y, vr, vb, pixel);
                  } else {
                      interpolate_pixel(src_raw, width_usize, height_usize, src_x, src_y, pixel);
-@@ -877,6 +974,15 @@ pub fn is_geometry_identity(params: &GeometryParams) -> bool {
+@@ -877,6 +963,14 @@ pub fn is_geometry_identity(params: &GeometryParams) -> bool {
          return false;
      }
  
 +    // Embedded data has an effect even without Lensfun values.
 +    if let Some(profile) = params.embedded.as_deref()
 +        && ((params.lens_distortion_enabled && profile.has_distortion)
-+            || (params.lens_tca_enabled && profile.has_tca)
-+            || (params.lens_vignette_enabled && profile.has_vignette))
++            || (params.lens_tca_enabled && profile.has_tca))
 +    {
 +        return false;
 +    }
@@ -1244,7 +1198,7 @@ index bc1e46f1..6b3c63b6 100644
      params.distortion == 0.0
          && params.vertical == 0.0
          && params.horizontal == 0.0
-@@ -917,3 +1023,245 @@ impl<'a> IntoCowImage<'a> for &'a std::sync::Arc<DynamicImage> {
+@@ -917,3 +1011,219 @@ impl<'a> IntoCowImage<'a> for &'a std::sync::Arc<DynamicImage> {
          Cow::Borrowed(self.as_ref())
      }
  }
@@ -1253,6 +1207,7 @@ index bc1e46f1..6b3c63b6 100644
 +mod lens_tests {
 +    use super::*;
 +    use crate::adjustments::embedded_lens_correction::PROFILE_KNOTS;
++    use crate::adjustments::lens_correction::LensProfile;
 +    use image::Rgb32FImage;
 +
 +    /// Builds a profile with one given curve for all three channels.
@@ -1263,10 +1218,25 @@ index bc1e46f1..6b3c63b6 100644
 +        Arc::new(EmbeddedLensProfile {
 +            source: "Test".to_string(),
 +            radial: [values.clone(), values.clone(), values],
-+            vignette: vec![1.0; PROFILE_KNOTS],
 +            has_distortion: true,
 +            has_tca: false,
-+            has_vignette: false,
++        })
++    }
++
++    /// A profile that only carries the lateral chromatic aberration.
++    fn tca_only_profile() -> Arc<EmbeddedLensProfile> {
++        let green: Vec<f32> = (0..PROFILE_KNOTS).map(|_| 1.0).collect();
++        let red: Vec<f32> = (0..PROFILE_KNOTS)
++            .map(|i| 1.0 + 0.001 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
++            .collect();
++        let blue: Vec<f32> = (0..PROFILE_KNOTS)
++            .map(|i| 1.0 - 0.002 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
++            .collect();
++        Arc::new(EmbeddedLensProfile {
++            source: "Test".to_string(),
++            radial: [red, green, blue],
++            has_distortion: false,
++            has_tca: true,
 +        })
 +    }
 +
@@ -1332,25 +1302,46 @@ index bc1e46f1..6b3c63b6 100644
 +        }
 +    }
 +
++    /// The auto mode merges both sources per correction type. A file that
++    /// only carries the TCA keeps the Lensfun distortion and vignetting.
++    #[test]
++    fn auto_mode_falls_back_per_correction_type() {
++        let mut params = base_params();
++        params.lens = Some(LensProfile {
++            distortion: Some([1.0, 0.1, 0.0, 0.0, 0.0]),
++            tca: None,
++            vignetting: Some([-0.3, 0.0, 0.0]),
++            distortion_scale: 1.0,
++            vignetting_scale: 1.0,
++        });
++        params.embedded = Some(tca_only_profile());
++
++        let model = warp_model(&params);
++        assert!(!model.embedded_distortion, "the file has no distortion");
++        assert!(model.embedded_tca, "the file has the TCA");
++        assert!(
++            model.has_lens_correction,
++            "Lensfun still supplies distortion"
++        );
++        assert!(model.has_vignetting, "Lensfun still supplies vignetting");
++
++        // The radius follows the Lensfun polynomial, not the table.
++        let hd = model.half_diagonal;
++        assert!((model.radial_factor(hd) - 1.1).abs() < 1e-4);
++
++        // The TCA comes from the table.
++        let (vr, vb) = model.embedded_tca_scales(hd, 0.0);
++        assert!((vr - 1.001).abs() < 1e-5, "vr = {}", vr);
++        assert!((vb - 0.998).abs() < 1e-5, "vb = {}", vb);
++
++        // The vignetting keeps the Lensfun gain.
++        assert!(model.vignette_gain(hd, 0.0) > 1.3);
++    }
++
 +    #[test]
 +    fn tca_factors_are_relative_to_green() {
-+        let green: Vec<f32> = (0..PROFILE_KNOTS).map(|_| 1.0).collect();
-+        let red: Vec<f32> = (0..PROFILE_KNOTS)
-+            .map(|i| 1.0 + 0.001 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
-+            .collect();
-+        let blue: Vec<f32> = (0..PROFILE_KNOTS)
-+            .map(|i| 1.0 - 0.002 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
-+            .collect();
-+
 +        let mut params = base_params();
-+        params.embedded = Some(Arc::new(EmbeddedLensProfile {
-+            source: "Test".to_string(),
-+            radial: [red, green, blue],
-+            vignette: vec![1.0; PROFILE_KNOTS],
-+            has_distortion: false,
-+            has_tca: true,
-+            has_vignette: false,
-+        }));
++        params.embedded = Some(tca_only_profile());
 +
 +        let model = warp_model(&params);
 +        assert!(!model.has_lens_correction);
@@ -1365,36 +1356,6 @@ index bc1e46f1..6b3c63b6 100644
 +        let (vr0, vb0) = model.embedded_tca_scales(0.0, 0.0);
 +        assert!((vr0 - 1.0).abs() < 1e-6);
 +        assert!((vb0 - 1.0).abs() < 1e-6);
-+    }
-+
-+    #[test]
-+    fn vignette_uses_table_directly() {
-+        let mut params = base_params();
-+        params.embedded = Some(Arc::new(EmbeddedLensProfile {
-+            source: "Test".to_string(),
-+            radial: [
-+                vec![1.0; PROFILE_KNOTS],
-+                vec![1.0; PROFILE_KNOTS],
-+                vec![1.0; PROFILE_KNOTS],
-+            ],
-+            vignette: (0..PROFILE_KNOTS)
-+                .map(|i| 1.0 + 0.6 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
-+                .collect(),
-+            has_distortion: false,
-+            has_tca: false,
-+            has_vignette: true,
-+        }));
-+
-+        let model = warp_model(&params);
-+        assert!(model.has_vignetting);
-+        let hd = model.half_diagonal;
-+        assert!((model.vignette_gain(0.0, 0.0) - 1.0).abs() < 1e-6);
-+        assert!((model.vignette_gain(hd, 0.0) - 1.6).abs() < 1e-4);
-+
-+        // The slider blends between 1.0 and the table value.
-+        params.lens_vignette_amount = 0.5;
-+        let model = warp_model(&params);
-+        assert!((model.vignette_gain(hd, 0.0) - 1.3).abs() < 1e-4);
 +    }
 +
 +    #[test]
@@ -1456,42 +1417,9 @@ index bc1e46f1..6b3c63b6 100644
 +            "the pixel is still at x = 140"
 +        );
 +    }
-+
-+    #[test]
-+    fn warp_applies_the_vignette_gain() {
-+        let mut params = base_params();
-+        params.embedded = Some(Arc::new(EmbeddedLensProfile {
-+            source: "Test".to_string(),
-+            radial: [
-+                vec![1.0; PROFILE_KNOTS],
-+                vec![1.0; PROFILE_KNOTS],
-+                vec![1.0; PROFILE_KNOTS],
-+            ],
-+            vignette: (0..PROFILE_KNOTS)
-+                .map(|i| 1.0 + 0.6 * (i as f32 / (PROFILE_KNOTS - 1) as f32))
-+                .collect(),
-+            has_distortion: false,
-+            has_tca: false,
-+            has_vignette: true,
-+        }));
-+
-+        let buf = vec![0.5f32; 200 * 200 * 3];
-+        let src = DynamicImage::ImageRgb32F(Rgb32FImage::from_vec(200, 200, buf).unwrap());
-+        let out = warp_image_geometry(&src, params).to_rgb32f();
-+
-+        // The center keeps its value.
-+        assert!((out.get_pixel(100, 100)[0] - 0.5).abs() < 1e-3);
-+
-+        // Point (190, 190) has the radius 0.9 of the half diagonal.
-+        // The gain there is 1 + 0.6 * 0.9 = 1.54.
-+        // `interpolate_pixel` leaves the last row and column black, thus the
-+        // test does not use the exact corner.
-+        let outer = out.get_pixel(190, 190)[0];
-+        assert!((outer - 0.5 * 1.54).abs() < 0.01, "outer = {}", outer);
-+    }
 +}
 diff --git a/src/components/panel/right/CropPanel.tsx b/src/components/panel/right/CropPanel.tsx
-index 8841637e..24530ff1 100644
+index 8841637e..374524eb 100644
 --- a/src/components/panel/right/CropPanel.tsx
 +++ b/src/components/panel/right/CropPanel.tsx
 @@ -24,7 +24,7 @@ import {
@@ -1503,7 +1431,7 @@ index 8841637e..24530ff1 100644
  import { getDefaultAdjustments, getOpenImageDefaults } from '../../../utils/developDefaults';
  import clsx from 'clsx';
  import { motion, AnimatePresence } from 'framer-motion';
-@@ -85,9 +85,12 @@ export default function CropPanel() {
+@@ -85,9 +85,13 @@ export default function CropPanel() {
    const [lenses, setLenses] = useState<string[]>([]);
    const [myLenses, setMyLenses] = useState<any[]>([]);
    const [lensInfo, setLensInfo] = useState<LensCorrectionInfo | null | undefined>(undefined);
@@ -1511,18 +1439,20 @@ index 8841637e..24530ff1 100644
    const localRotationRef = useRef<number | null>(null);
  
    const lensMode = adjustments.lensCorrectionMode || 'manual';
-+  // "embedded" is a form of "auto". The toggle shows both states as "Auto".
++  // Old sidecars store "embedded". The toggle shows it as "Auto", because the
++  // auto mode prefers the embedded data and only falls back per type.
 +  const isAutoMode = lensMode === 'auto' || lensMode === 'embedded';
  
    const [modeBubbleStyle, setModeBubbleStyle] = useState({});
    const isModeInitialAnimation = useRef(true);
-@@ -187,7 +190,25 @@ export default function CropPanel() {
+@@ -186,6 +190,25 @@ export default function CropPanel() {
+     }
    }, [adjustments.lensMaker]);
  
-   useEffect(() => {
--    if (!selectedImage?.path) {
++  useEffect(() => {
 +    // The values that the camera maker wrote into the RAW file have
-+    // priority. They are usually more exact than a measured database.
++    // priority per correction type. They are usually more exact than a
++    // measured database.
 +    if (!selectedImage?.path || !isAutoMode) {
 +      setEmbeddedProfile(null);
 +      return;
@@ -1538,27 +1468,23 @@ index 8841637e..24530ff1 100644
 +    };
 +  }, [selectedImage?.path, isAutoMode]);
 +
-+  useEffect(() => {
-+    if (!selectedImage?.path || lensMode === 'embedded') {
+   useEffect(() => {
+     if (!selectedImage?.path) {
        setLensInfo(null);
-       return;
-     }
-@@ -371,9 +392,11 @@ export default function CropPanel() {
+@@ -371,8 +394,10 @@ export default function CropPanel() {
      [myLenses, setAdjustments],
    );
  
 -  const hasDistortion = !!lensInfo?.distortion;
 -  const hasTca = !!lensInfo?.tca;
--  const hasVignetting = !!lensInfo?.vignetting;
-+  const usesEmbedded = embeddedProfile !== null;
-+
-+  const hasDistortion = usesEmbedded ? !!embeddedProfile?.hasDistortion : !!lensInfo?.distortion;
-+  const hasTca = usesEmbedded ? !!embeddedProfile?.hasTca : !!lensInfo?.tca;
-+  const hasVignetting = usesEmbedded ? !!embeddedProfile?.hasVignette : !!lensInfo?.vignetting;
++  // Each correction type can come from a different source. The RAW file
++  // carries distortion and TCA, Lensfun fills the rest.
++  const hasDistortion = !!embeddedProfile?.hasDistortion || !!lensInfo?.distortion;
++  const hasTca = !!embeddedProfile?.hasTca || !!lensInfo?.tca;
+   const hasVignetting = !!lensInfo?.vignetting;
  
    const myLensOptions = useMemo(() => {
-     if (myLenses.length === 0) {
-@@ -386,7 +409,7 @@ export default function CropPanel() {
+@@ -386,7 +411,7 @@ export default function CropPanel() {
    }, [myLenses, t]);
  
    useEffect(() => {
@@ -1567,7 +1493,7 @@ index 8841637e..24530ff1 100644
      const targetX = `${selectedIndex * 100}%`;
      const targetWidth = '50%';
  
-@@ -403,11 +426,26 @@ export default function CropPanel() {
+@@ -403,7 +428,7 @@ export default function CropPanel() {
          width: targetWidth,
        });
      }
@@ -1575,37 +1501,8 @@ index 8841637e..24530ff1 100644
 +  }, [lensMode, isAutoMode]);
  
    const handleModeChange = useCallback(
--    (mode: 'auto' | 'manual') => setAdjustments((prev) => ({ ...prev, lensCorrectionMode: mode })),
--    [setAdjustments],
-+    async (mode: 'auto' | 'manual') => {
-+      if (mode === 'manual') {
-+        setAdjustments((prev) => ({ ...prev, lensCorrectionMode: mode }));
-+        return;
-+      }
-+      // Auto detection prefers the embedded data. Make that state explicit,
-+      // the toggle shows it as "Auto" too.
-+      const embedded = await invoke<EmbeddedLensProfileInfo | null>('get_embedded_lens_profile', {
-+        path: selectedImage?.path ?? '',
-+      }).catch(() => null);
-+      setEmbeddedProfile(embedded ?? null);
-+      setAdjustments((prev) => ({
-+        ...prev,
-+        lensCorrectionMode: embedded ? 'embedded' : 'auto',
-+      }));
-+    },
-+    [selectedImage?.path, setAdjustments],
-   );
- 
-   const handleTransformContextMenu = (e: React.MouseEvent) => {
-@@ -448,6 +486,7 @@ export default function CropPanel() {
- 
-     const handleResetLens = async () => {
-       setLenses([]);
-+      setEmbeddedProfile(null);
-       const defaults = await getOpenImageDefaults();
-       setAdjustments((prev: Adjustments) => ({
-         ...prev,
-@@ -958,7 +997,7 @@ export default function CropPanel() {
+     (mode: 'auto' | 'manual') => setAdjustments((prev) => ({ ...prev, lensCorrectionMode: mode })),
+@@ -958,7 +983,7 @@ export default function CropPanel() {
                                onClick={() => handleModeChange('auto')}
                                className={clsx(
                                  'relative flex-1 flex items-center justify-center gap-2 px-3 p-1.5 text-sm font-medium rounded-md transition-colors',
@@ -1614,7 +1511,7 @@ index 8841637e..24530ff1 100644
                                )}
                                style={{ WebkitTapHighlightColor: 'transparent' }}
                              >
-@@ -981,18 +1020,25 @@ export default function CropPanel() {
+@@ -981,27 +1006,37 @@ export default function CropPanel() {
                            </div>
                          </div>
  
@@ -1622,72 +1519,76 @@ index 8841637e..24530ff1 100644
 +                        {isAutoMode ? (
                            <div
                              className={clsx(
-                               'w-full flex items-center justify-center gap-2 p-3 text-sm rounded-md border transition-colors',
+-                              'w-full flex items-center justify-center gap-2 p-3 text-sm rounded-md border transition-colors',
 -                              lensInfo === null
 -                                ? 'bg-red-500/10 text-red-400 border-red-500/20'
 -                                : lensInfo
 -                                  ? 'bg-green-500/10 text-green-400 border-green-500/20'
--                                  : 'bg-bg-primary border-surface text-text-secondary',
-+                              usesEmbedded
++                              'w-full flex flex-col items-center justify-center gap-1 p-3 text-sm rounded-md border transition-colors',
++                              embeddedProfile || lensInfo
 +                                ? 'bg-green-500/10 text-green-400 border-green-500/20'
 +                                : lensInfo === null
 +                                  ? 'bg-red-500/10 text-red-400 border-red-500/20'
-+                                  : lensInfo
-+                                    ? 'bg-green-500/10 text-green-400 border-green-500/20'
-+                                    : 'bg-bg-primary border-surface text-text-secondary',
+                                   : 'bg-bg-primary border-surface text-text-secondary',
                              )}
                            >
--                            {lensInfo === undefined ? (
-+                            {usesEmbedded ? (
-+                              <>
++                            {embeddedProfile && (
++                              <span className="flex items-center gap-2">
 +                                <Check size={16} />{' '}
 +                                {t('modals.lensCorrection.embeddedSource', { source: embeddedProfile.source })}
-+                              </>
-+                            ) : lensInfo === undefined ? (
-                               <>
++                              </span>
++                            )}
+                             {lensInfo === undefined ? (
+-                              <>
++                              <span className="flex items-center gap-2">
                                  <Loader size={16} className="animate-spin" /> {t('modals.lensCorrection.detectingExif')}
-                               </>
-@@ -1000,7 +1046,11 @@ export default function CropPanel() {
-                               t('modals.lensCorrection.lensProfileNotFound')
+-                              </>
++                              </span>
+                             ) : lensInfo === null ? (
+-                              t('modals.lensCorrection.lensProfileNotFound')
++                              embeddedProfile ? null : t('modals.lensCorrection.lensProfileNotFound')
                              ) : (
-                               <>
+-                              <>
 -                                <Check size={16} /> {lensInfo.maker} - {lensInfo.model}
+-                              </>
++                              <span className="flex items-center gap-2">
 +                                <Check size={16} />{' '}
 +                                {t('modals.lensCorrection.lensfunSource', {
 +                                  maker: lensInfo.maker,
 +                                  model: lensInfo.model,
 +                                })}
-                               </>
++                              </span>
                              )}
                            </div>
+                         ) : (
 diff --git a/src/i18n/locales/de.json b/src/i18n/locales/de.json
-index 6a3e9698..4a6f320a 100644
+index 6a3e9698..71aaadf9 100644
 --- a/src/i18n/locales/de.json
 +++ b/src/i18n/locales/de.json
-@@ -1822,6 +1822,8 @@
+@@ -1821,6 +1821,8 @@
+       "databaseNotice": "Objektivdatenbank bereitgestellt vom <0>Lensfun Projekt</0> (<1>CC BY-SA 3.0</1>).",
        "detecting": "Wird erkannt...",
        "detectingExif": "EXIF wird erkannt...",
-       "distortion": "Verzerrung",
 +      "embeddedSource": "Eingebettete Daten ({{source}})",
 +      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
+       "distortion": "Verzerrung",
        "lensFound": "Objektiv gefunden",
        "lensProfileNotFound": "Objektivprofil nicht gefunden",
-       "manageLensesPlaceholder": "Verwalten Sie Ihre Objektive in den Einstellungen",
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index 77e1c753..66a8795a 100644
+index 77e1c753..10024ed1 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
-@@ -1822,6 +1822,8 @@
+@@ -1821,6 +1821,8 @@
+       "databaseNotice": "Lens database provided by the <0>Lensfun Project</0> (<1>CC BY-SA 3.0</1>).",
        "detecting": "Detecting...",
        "detectingExif": "Detecting EXIF...",
-       "distortion": "Distortion",
 +      "embeddedSource": "Embedded data ({{source}})",
 +      "lensfunSource": "Lensfun: {{maker}} - {{model}}",
+       "distortion": "Distortion",
        "lensFound": "Lens Found",
        "lensProfileNotFound": "Lens profile not found",
-       "manageLensesPlaceholder": "Manage your lenses in Settings",
 diff --git a/src/utils/adjustments.ts b/src/utils/adjustments.ts
-index c5b8bb9e..a040c999 100644
+index c5b8bb9e..c3034127 100644
 --- a/src/utils/adjustments.ts
 +++ b/src/utils/adjustments.ts
 @@ -95,7 +95,9 @@ export const LENS_CORRECTION_OFF: Partial<Adjustments> = {
@@ -1701,7 +1602,7 @@ index c5b8bb9e..a040c999 100644
    (adjustments.lensDistortionEnabled || adjustments.lensTcaEnabled || adjustments.lensVignetteEnabled);
  
  export enum DetailsAdjustment {
-@@ -259,6 +261,17 @@ export enum LensAdjustment {
+@@ -259,6 +261,16 @@ export enum LensAdjustment {
    LensVignetteEnabled = 'lensVignetteEnabled',
  }
  
@@ -1713,13 +1614,12 @@ index c5b8bb9e..a040c999 100644
 +  source: string;
 +  hasDistortion: boolean;
 +  hasTca: boolean;
-+  hasVignette: boolean;
 +}
 +
  export type GuideOrientation = 'vertical' | 'horizontal';
  
  export interface GuideLine {
-@@ -386,7 +399,7 @@ export interface Adjustments {
+@@ -386,7 +398,7 @@ export interface Adjustments {
    fogGlow: number;
    fogTemperature: number;
    fogTint: number;
